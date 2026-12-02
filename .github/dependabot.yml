@@ -1,0 +1,8 @@
+# Checks the Python packages in requirements.txt every week and opens a pull request
+# when a newer or security-patched version exists.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"

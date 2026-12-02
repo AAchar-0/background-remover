@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata in this file."
+title: "Background Remover"
+abstract: >-
+  A Streamlit web application that removes the background from photos with rembg,
+  cleans and upscales the result with Pillow, and exports true transparent RGBA PNG files.
+type: software
+authors:
+  - given-names: "Anade"
+    family-names: "A'Acharo"
+version: 1.0.0
+date-released: 2026-12-02
+license: MIT
+repository-code: "https://github.com/AAchar-0/background-remover"
+url: "https://background-remover.streamlit.app"
+keywords:
+  - background removal
+  - image processing
+  - streamlit
+  - rembg
+  - transparent png
