@@ -1,6 +1,6 @@
 """
-Background Remover
-==================
+A2A BG.Remove
+=============
 A single-file Streamlit app that removes the background from any photo, protects
 what should stay (for example trousers), follows plain-language instructions such
 as "remove the chair", enhances the result and exports a true transparent PNG.
@@ -28,6 +28,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -62,9 +63,11 @@ LIVE_URL = "https://anade-background-remover.streamlit.app"
 # Colours for both themes. Everything on the page reads these, so changing a value
 # here changes the whole app. Light is used by default; dark follows the device.
 LIGHT = {"bg": "#f6f7f9", "surface": "#ffffff", "text": "#14181f", "muted": "#5b6472",
-         "border": "#d3d8e0", "accent": "#0f766e", "accent-ink": "#ffffff"}
+         "border": "#d3d8e0", "accent": "#0f766e", "accent-ink": "#ffffff",
+         "tag-bg": "#d6e6ff", "tag-ink": "#1d4380"}
 DARK = {"bg": "#0f1216", "surface": "#171b21", "text": "#e8ebf0", "muted": "#9aa4b2",
-        "border": "#2a3039", "accent": "#2dd4bf", "accent-ink": "#06201d"}
+        "border": "#2a3039", "accent": "#2dd4bf", "accent-ink": "#06201d",
+        "tag-bg": "#223a5e", "tag-ink": "#b9d4ff"}
 
 # A dict maps a friendly label to the real rembg model name.
 MODELS = {
@@ -77,10 +80,10 @@ MODELS = {
 DEFAULT_MODEL = "isnet-general-use"
 
 # Instead of rejecting big pictures, the app quietly works at a safe size.
-MAX_WORK_SIDE = 4096       # longest side (pixels) fed to the model
-OUTPUT_MAX_SIDE = 6000     # longest side (pixels) after upscaling
+MAX_WORK_SIDE = 2560       # longest side (pixels) fed to the model (it looks at 1024 anyway)
+OUTPUT_MAX_SIDE = 5000     # longest side (pixels) after upscaling
 MATTING_MAX_SIDE = 2400    # edge refinement is only used up to this size
-PREVIEW_SIDE = 1400        # longest side (pixels) of the on-screen previews
+PREVIEW_SIDE = 1100        # longest side (pixels) of the on-screen previews
 AI_SIDE = 1024             # longest side (pixels) of the copy sent for analysis
 INSTRUCTION_MAX = 300      # longest accepted written instruction (characters)
 
@@ -195,8 +198,18 @@ def make_preview(img: Image.Image, max_side: int = PREVIEW_SIDE) -> Image.Image:
 
 def to_png_bytes(img: Image.Image) -> bytes:
     buffer = io.BytesIO()
-    img.save(buffer, format="PNG", compress_level=6)
+    img.save(buffer, format="PNG", compress_level=4)   # level 4 is much faster than 6, files are only slightly bigger
     return buffer.getvalue()
+
+
+def image_uri(img: Image.Image) -> str:
+    """A compact data URI for on-screen previews: WebP keeps transparency at a fraction of PNG's size."""
+    try:
+        buffer = io.BytesIO()
+        img.save(buffer, format="WEBP", quality=88, method=4)
+        return data_uri(buffer.getvalue(), "image/webp")
+    except (OSError, ValueError, KeyError):
+        return data_uri(to_png_bytes(img), "image/png")
 
 
 def to_jpeg_bytes(img: Image.Image, quality: int = 90) -> bytes:
@@ -210,13 +223,64 @@ def data_uri(raw: bytes, mime: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
+def decontaminate(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
+    """Remove the old background colour from half-transparent edge pixels.
+
+    Edge pixels of a cutout still carry some of the colour that was behind them (a green or
+    beige fringe). Each one is replaced by the colour found just inside the subject."""
+    try:
+        import cv2
+
+        a = np.asarray(alpha, dtype=np.float32) / 255.0
+        colour = np.asarray(rgb, dtype=np.float32)
+        sigma = max(2, int(max(rgb.size) * 0.004))
+        core = (a > 0.97).astype(np.float32)              # solid interior of the subject
+        spread = cv2.GaussianBlur(colour * core[..., None], (0, 0), sigma)
+        weight = cv2.GaussianBlur(core, (0, 0), sigma)
+        inside = spread / np.maximum(weight[..., None], 1e-3)
+        t = (np.clip((0.97 - a) / 0.25, 0.0, 1.0) * (weight > 0.02))[..., None]   # edge pixels take the inside colour
+        return Image.fromarray(np.clip(colour * (1 - t) + inside * t, 0, 255).astype(np.uint8))
+    except Exception:
+        return rgb   # cleaning the fringe is a bonus, never a reason to fail
+
+
+def clean_alpha(alpha: Image.Image) -> Image.Image:
+    """Remove tiny stray specks and fill tiny pin-holes so the cutout looks clean."""
+    try:
+        import cv2
+
+        a = np.asarray(alpha)
+        solid = (a > 127).astype(np.uint8)
+        total = solid.size
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
+        big = np.zeros(count, bool)
+        big[1:] = stats[1:, cv2.CC_STAT_AREA] >= max(30, int(total * 0.0008))
+        specks = (solid == 1) & (~big[labels])             # small separate islands
+        out = a.astype(np.float32)
+        if specks.any():
+            grown = cv2.dilate(specks.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            out[grown & (a < 255)] = 0
+            out[specks] = 0
+        inverse = (1 - solid).astype(np.uint8)
+        count2, labels2, stats2, _ = cv2.connectedComponentsWithStats(inverse, connectivity=4)
+        small = np.zeros(count2, bool)
+        small[1:] = stats2[1:, cv2.CC_STAT_AREA] < max(20, int(total * 0.0003))
+        for edge_label in set(labels2[0, :]) | set(labels2[-1, :]) | set(labels2[:, 0]) | set(labels2[:, -1]):
+            small[edge_label] = False                      # a region touching the border is real background
+        out[small[labels2] & (inverse == 1)] = 255         # tiny pin-holes inside the subject
+        return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+    except Exception:
+        return alpha
+
+
 def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int,
                   enhance: bool, trim_edges: bool) -> Image.Image:
-    """Upscale, sharpen and clean the cutout, then merge colour and transparency.
+    """Clean the edge colours, upscale, sharpen and merge colour and transparency.
 
     Colour and transparency (alpha) are treated separately, which avoids the dark
     halos that appear when see-through pixels are resized together with visible ones.
     """
+    rgb = decontaminate(rgb, alpha)
     width, height = rgb.size
     scale = 1.0
     if upscale > 1:
@@ -227,9 +291,9 @@ def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int,
         alpha = alpha.resize(new_size, Image.Resampling.BICUBIC)
     if enhance:
         radius = 1.0 + 0.5 * max(scale - 1.0, 0.0)
-        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=radius, percent=70, threshold=2))
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.03)
-        rgb = ImageEnhance.Color(rgb).enhance(1.04)
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=radius, percent=80, threshold=2))
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
+        rgb = ImageEnhance.Color(rgb).enhance(1.05)
     if trim_edges:
         alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))
     # A lambda is a tiny one-line function: drop faint specks, fill nearly solid areas.
@@ -240,17 +304,17 @@ def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int,
 
 
 @st.cache_data(show_spinner=False, max_entries=4)
-def make_input_preview(data: bytes) -> str:
-    """A small upright JPEG (as a data URI) of the chosen photo for the photo box."""
+def make_input_preview(data: bytes) -> tuple[str, int, int]:
+    """A small upright JPEG (data URI) of the chosen photo, with its width and height."""
     img = make_preview(normalize(open_image(data)), 900)
-    return data_uri(to_jpeg_bytes(img, 85), "image/jpeg")
+    return data_uri(to_jpeg_bytes(img, 82), "image/jpeg"), img.size[0], img.size[1]
 
 
 @st.cache_data(show_spinner=False, max_entries=4)
 def make_background_preview(data: bytes) -> str:
     """A small JPEG (as a data URI) of a background picture the user browsed for."""
     img = make_preview(normalize(open_image(data)), 1200)
-    return data_uri(to_jpeg_bytes(img, 85), "image/jpeg")
+    return data_uri(to_jpeg_bytes(img, 82), "image/jpeg")
 
 
 # ---------------------------------------------------------------------------
@@ -260,12 +324,38 @@ def make_background_preview(data: bytes) -> str:
 # photo. It sometimes drops things that belong to the subject (dark trousers, a bag).
 # Smart cutout adds a second opinion that understands the picture and can follow
 # a written instruction, then combines it with the model's fine edges.
-@st.cache_resource(show_spinner=False, max_entries=2)
-def get_session(model_name: str):
-    """Load a rembg model once and share it. (Imported here so the page opens fast.)"""
-    from rembg import new_session
+@st.cache_resource(show_spinner=False)
+def model_store() -> dict:
+    """Holds the loaded models and starts loading the default one in the background.
 
-    return new_session(model_name)
+    Loading a model takes several seconds. Starting it as soon as the page opens means it is
+    usually ready by the time someone presses Remove background."""
+    store = {"lock": threading.Lock(), "sessions": {}}
+
+    def warm() -> None:
+        try:
+            load_session(store, DEFAULT_MODEL)
+        except Exception:
+            pass   # the first real request tries again and shows a proper message
+
+    threading.Thread(target=warm, daemon=True).start()
+    return store
+
+
+def load_session(store: dict, model_name: str):
+    with store["lock"]:                                  # one loader at a time
+        sessions = store["sessions"]
+        if model_name not in sessions:
+            from rembg import new_session                # imported here so the page opens fast
+
+            if len(sessions) >= 2:                       # keep memory use low
+                sessions.pop(next(iter(sessions)))
+            sessions[model_name] = new_session(model_name)
+        return sessions[model_name]
+
+
+def get_session(model_name: str):
+    return load_session(model_store(), model_name)
 
 
 def get_secret(name: str) -> str | None:
@@ -285,105 +375,200 @@ def ai_available() -> bool:
     return bool(get_secret("GEMINI_API_KEY"))
 
 
-# Newest first. The first model that answers is used, so a retired name is skipped.
-GEMINI_MODELS = ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash")
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_FALLBACK = ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash")
 
-AI_PROMPT = """You prepare a photo for background removal.
+AI_PROMPT = """You prepare a photo for background removal. Read the user's instruction carefully.
 The user's instruction (may be empty): "{instruction}"
 
 Return ONLY a JSON list. Each entry has:
-  "label": a short description,
+  "label": a short name of the thing,
   "action": "keep", "remove" or "keep_only",
   "box_2d": [y0, x0, y1, x1] normalised to 0-1000,
   "mask": the segmentation mask inside the box as a base64 PNG probability map.
 
-Rules:
-- "keep" is something that must stay visible. By default, give ONE "keep" entry for the whole main
-  subject including ALL its clothing, trousers, skirt, shoes, hair, hat, glasses, bags and anything
-  it holds or wears. A person's legs, trousers and shoes are part of the person.
-- "remove" is something that must become transparent. Use it only when the instruction asks to
-  remove, erase or delete something. Do not remove parts of the main subject unless asked.
-- "keep_only" is used only when the instruction says to keep only certain things. List exactly those
-  things with this action; everything else will be removed.
-- Never output the plain background as "keep".
-- With an empty instruction, output only the "keep" entry for the main subject.
+What the actions mean:
+- "keep": something that must stay visible. Use it for the main subject and for anything the user
+  asks to keep, leave, preserve, retain or "not remove". Example: "leave the bed in the background"
+  gives a "keep" entry for the bed, and the person is kept too.
+- "remove": something that must become transparent. Use it only when the user asks to remove, erase,
+  delete, cut out, take away or get rid of something. Example: "remove the plant" gives a "remove"
+  entry for the plant. Never remove the main subject unless the user clearly asks.
+- "keep_only": use it only when the user says to keep only certain things ("keep only the dog").
+  List exactly those things with this action; everything else will be removed.
+
+Always include ONE "keep" entry for the whole main subject (the person or object the photo is about),
+including ALL its clothing, trousers, skirt, shoes, hair, hat, glasses, bags and anything it holds
+or wears. A person's legs, trousers and shoes are part of the person, so the box must reach the
+person's feet or the bottom of the visible body. Use more entries when the instruction names more
+things. Never output the plain background as "keep".
 """
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def available_models(key: str) -> tuple[str, ...]:
+    """Ask the service which Flash models this key can use, newest first.
+
+    Model names change often, so they are looked up instead of being written into the code."""
+    ranked: list[tuple[float, int, str]] = []
+    try:
+        request = urllib.request.Request(f"{GEMINI_BASE}/models?pageSize=200", headers={"x-goog-api-key": key})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        for entry in payload.get("models", []):
+            if "generateContent" not in entry.get("supportedGenerationMethods", []):
+                continue
+            name = str(entry.get("name", "")).replace("models/", "")
+            match = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-[a-z0-9.-]+)?", name)
+            if not match or float(match.group(1)) < 2.5:
+                continue
+            suffix = match.group(2) or ""
+            if any(word in suffix for word in ("image", "tts", "live", "audio", "lite", "robotics", "computer")):
+                continue
+            ranked.append((float(match.group(1)), 0 if not suffix else -1, name))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+    names = [name for _, _, name in sorted(ranked, reverse=True)]
+    return tuple(names[:4]) or GEMINI_FALLBACK
+
+
+def _explain(codes: list[int]) -> str:
+    """Turn the list of error codes into a plain sentence."""
+    if 429 in codes:
+        return "the free limit was reached, please try again in a minute"
+    if codes and all(code in (401, 403) for code in codes):
+        return "the key was rejected"
+    if 404 in codes:
+        return "no suitable model was found"
+    if codes and all(code == 0 for code in codes):
+        return "the service gave an empty answer"
+    shown = "/".join(str(code) for code in sorted(set(codes)) if code)
+    return f"the service returned an error {shown}".strip()
 
 
 def _gemini_call(key: str, jpeg: bytes, prompt: str) -> str:
     """Send the photo and prompt to the analysis service and return its text answer."""
     parts = [{"text": prompt},
              {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}}]
-    last_error = "no model answered"
-    for model in GEMINI_MODELS:
+    chosen = get_secret("GEMINI_MODEL")
+    models = ([chosen] if chosen else []) + list(available_models(key))
+    codes: list[int] = []
+    for model in models:
         # Newer models take a thinking "level", 2.5 takes a "budget"; fall back to neither.
         for thinking in ({"thinkingBudget": 0} if "2.5" in model else {"thinkingLevel": "minimal"}, None):
-            config = {"temperature": 0.2, "responseMimeType": "application/json"}
+            config = {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": 8192}
             if thinking:
                 config["thinkingConfig"] = thinking
             body = json.dumps({"contents": [{"role": "user", "parts": parts}],
                                "generationConfig": config}).encode("utf-8")
             request = urllib.request.Request(
-                GEMINI_URL.format(model=model), data=body, method="POST",
+                f"{GEMINI_BASE}/models/{model}:generateContent", data=body, method="POST",
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},
             )
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                last_error = f"http {exc.code}"
-                if exc.code in (401, 403):
-                    raise AIUnavailable("the service rejected the key") from exc
+                if exc.code == 401:
+                    raise AIUnavailable("the key was rejected") from exc
+                codes.append(exc.code)
                 if exc.code == 400 and thinking:
                     continue          # this model does not accept that thinking setting
-                break                 # unknown model, busy or overloaded: try the next model
+                break                 # unknown model, no access or busy: try the next model
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 raise AIUnavailable("the service could not be reached") from exc
             try:
                 texts = [p.get("text", "") for p in payload["candidates"][0]["content"]["parts"]]
             except (KeyError, IndexError, TypeError):
-                last_error = "empty answer"
+                codes.append(0)
                 break
             answer = "".join(texts).strip()
             if answer:
                 return answer
-            last_error = "empty answer"
+            codes.append(0)
             break
-    raise AIUnavailable(last_error)
+    raise AIUnavailable(_explain(codes))
 
 
 def parse_items(text: str) -> list[dict]:
-    """Turn the service's JSON answer into a list of dicts, tolerating code fences."""
+    """Turn the service's JSON answer into a list of dicts.
+
+    Tolerates code fences, a wrapping object and an answer that was cut off part-way:
+    every complete entry is still recovered."""
     cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
-    data = json.loads(cleaned)
-    if isinstance(data, dict):   # sometimes the list is wrapped in an object
-        data = next((v for v in data.values() if isinstance(v, list)), [])
-    return [item for item in data if isinstance(item, dict)]
+    try:
+        data = json.loads(cleaned)
+    except ValueError:
+        data, decoder, position = [], json.JSONDecoder(), 0
+        while True:
+            start = cleaned.find("{", position)
+            if start < 0:
+                break
+            try:
+                found, length = decoder.raw_decode(cleaned[start:])
+                data.append(found)
+                position = start + length
+            except ValueError:
+                position = start + 1
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list)), [data])
+    return [item for item in data if isinstance(item, dict) and "box_2d" in item]
 
 
-def mask_from_item(item: dict, size: tuple[int, int]) -> Image.Image | None:
-    """Rebuild a full-size black-and-white mask from one answer entry."""
+def box_pixels(item: dict, size: tuple[int, int]) -> tuple[int, int, int, int] | None:
+    """The entry's box as pixel coordinates (x0, y0, x1, y1), or None if it is unusable."""
     try:
         box = [float(v) for v in item["box_2d"]]
-        raw = str(item["mask"])
-        raw = raw.split(",", 1)[1] if raw.startswith("data:") else raw
         width, height = size
         y0, x0 = max(0, int(box[0] / 1000 * height)), max(0, int(box[1] / 1000 * width))
         y1, x1 = min(height, int(box[2] / 1000 * height)), min(width, int(box[3] / 1000 * width))
-        if y0 >= y1 or x0 >= x1:
-            return None
+        return (x0, y0, x1, y1) if (x1 - x0 >= 8 and y1 - y0 >= 8) else None
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def mask_from_item(item: dict, size: tuple[int, int]) -> Image.Image | None:
+    """Rebuild a full-size black-and-white mask from the mask the service drew."""
+    pixels = box_pixels(item, size)
+    if pixels is None:
+        return None
+    try:
+        raw = str(item["mask"])
+        raw = raw.split(",", 1)[1] if raw.startswith("data:") else raw
+        x0, y0, x1, y1 = pixels
         piece = Image.open(io.BytesIO(base64.b64decode(raw))).convert("L")
         piece = piece.resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
         piece = piece.point(lambda v: 255 if v > 127 else 0)   # keep the confident pixels
         full = Image.new("L", size, 0)
         full.paste(piece, (x0, y0))
         return full
-    except (KeyError, IndexError, TypeError, ValueError, OSError):
+    except (KeyError, TypeError, ValueError, OSError):
         return None
 
 
-def ask_regions(rgb: Image.Image, instruction: str) -> dict[str, list[Image.Image]]:
+def box_mask(rgb: Image.Image, item: dict) -> Image.Image | None:
+    """When the service gave a box but no usable mask, find the object inside the box with GrabCut."""
+    pixels = box_pixels(item, rgb.size)
+    if pixels is None:
+        return None
+    try:
+        import cv2
+
+        width, height = rgb.size
+        scale = min(1.0, 640 / max(width, height))
+        small_size = (max(16, round(width * scale)), max(16, round(height * scale)))
+        image = np.ascontiguousarray(np.asarray(rgb.resize(small_size, Image.Resampling.LANCZOS))[:, :, ::-1])
+        x0, y0, x1, y1 = (int(v * scale) for v in pixels)
+        rect = (x0, y0, max(4, min(small_size[0] - x0, x1 - x0)), max(4, min(small_size[1] - y0, y1 - y0)))
+        state = np.zeros(image.shape[:2], np.uint8)
+        cv2.grabCut(image, state, rect, np.zeros((1, 65)), np.zeros((1, 65)), 3, cv2.GC_INIT_WITH_RECT)
+        out = np.where((state == cv2.GC_FGD) | (state == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        return Image.fromarray(out).resize(rgb.size, Image.Resampling.BILINEAR).point(lambda v: 255 if v > 127 else 0)
+    except Exception:
+        return None
+
+
+def ask_regions(rgb: Image.Image, instruction: str) -> dict:
     """Ask the analysis service what to keep and what to remove. Raises AIUnavailable."""
     key = get_secret("GEMINI_API_KEY")
     if not key:
@@ -394,17 +579,36 @@ def ask_regions(rgb: Image.Image, instruction: str) -> dict[str, list[Image.Imag
     try:
         items = parse_items(answer)
     except ValueError as exc:   # json.JSONDecodeError is a ValueError
-        raise AIUnavailable("the answer could not be read") from exc
-    regions: dict[str, list[Image.Image]] = {"keep": [], "remove": [], "only": []}
+        raise AIUnavailable("its answer could not be read") from exc
+    regions: dict = {"keep": [], "remove": [], "only": [], "labels": {"keep": [], "remove": [], "only": []}}
     for item in items:
         action = str(item.get("action", "keep")).lower().replace(" ", "_")
         slot = {"keep": "keep", "remove": "remove", "keep_only": "only", "only": "only"}.get(action)
-        mask = mask_from_item(item, rgb.size)   # the box is relative, so any size works
-        if slot and mask is not None:
-            regions[slot].append(mask)
-    if not any(regions.values()):
-        raise AIUnavailable("nothing was found")
+        if slot is None:
+            continue
+        mask = mask_from_item(item, rgb.size)
+        if mask is None:
+            mask = box_mask(rgb, item)          # no usable mask: find the object inside its box
+        if mask is None:
+            continue
+        share = float((np.asarray(mask) > 127).mean())
+        if share < 0.0005 or share > 0.92:      # nothing, or the whole picture: not believable
+            continue
+        regions[slot].append(mask)
+        regions["labels"][slot].append(str(item.get("label", "")).strip()[:40] or "item")
+    if not any(regions[slot] for slot in ("keep", "remove", "only")):
+        raise AIUnavailable("nothing in the photo matched the description")
     return regions
+
+
+def describe_regions(regions: dict) -> str:
+    """One plain sentence saying what smart cutout understood, so the result is never a mystery."""
+    labels = regions["labels"]
+    if labels["only"]:
+        return "Smart cutout kept only: " + ", ".join(labels["only"]) + "."
+    kept = ", ".join(labels["keep"]) or "nothing extra"
+    removed = ", ".join(labels["remove"]) or "nothing"
+    return f"Smart cutout kept: {kept}. Removed: {removed}."
 
 
 def _grow(mask: np.ndarray, pixels: int) -> np.ndarray:
@@ -493,14 +697,19 @@ def local_person_union(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
 
 
 def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tuple[Image.Image, list[str]]:
-    """Run the smart cutout and report anything the user should know."""
+    """Run the smart cutout and report what happened, in plain words."""
     notes: list[str] = []
     instruction = " ".join(instruction.split())[:INSTRUCTION_MAX]
     if ai_available():
         try:
-            return apply_regions(rgb, alpha, ask_regions(rgb, instruction)), notes
-        except AIUnavailable:
-            notes.append("Smart cutout was busy, so the standard method was used. Try again in a moment.")
+            regions = ask_regions(rgb, instruction)
+            adjusted = apply_regions(rgb, alpha, regions)
+            notes.append(describe_regions(regions))
+            return adjusted, notes
+        except AIUnavailable as exc:
+            notes.append(f"Smart cutout could not use the online service ({exc}), so the standard method was used.")
+        except Exception as exc:
+            notes.append(f"Smart cutout hit a problem ({type(exc).__name__}), so the standard method was used.")
     elif instruction:
         notes.append("Written instructions are not switched on for this app yet, so only the standard method was used.")
     try:
@@ -511,7 +720,7 @@ def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tupl
 
 def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim_edges: bool,
                  refine_edges: bool, smart: bool, instruction: str) -> dict:
-    """Full pipeline: decode, normalize, remove background, adjust, enhance, encode."""
+    """Full pipeline: decode, normalize, remove background, adjust, clean, enhance, encode."""
     from rembg import remove
 
     rgb = cap_long_side(normalize(open_image(data)), MAX_WORK_SIDE)
@@ -533,12 +742,13 @@ def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim
     if smart:   # the description only applies when smart cutout is switched on
         alpha, extra = smart_adjust(rgb, alpha, instruction)
         notes.extend(extra)
+    alpha = clean_alpha(alpha)
 
     final = finish_cutout(rgb, alpha, upscale, enhance, trim_edges)
     return {
         "png": to_png_bytes(final),
-        "result_preview": to_png_bytes(make_preview(final)),
-        "original_preview": to_jpeg_bytes(make_preview(rgb)),
+        "result_uri": image_uri(make_preview(final)),
+        "original_uri": data_uri(to_jpeg_bytes(make_preview(rgb), 82), "image/jpeg"),
         "size": final.size,
         "notes": notes,
     }
@@ -572,6 +782,7 @@ def valid_color(value: str, fallback: str = "#ffffff") -> str:
 # ---------------------------------------------------------------------------
 # 4. Page styling and small HTML builders
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=8)   # the same tile is asked for on every page load
 def tile_uri(light: tuple[int, int, int], dark: tuple[int, int, int]) -> str:
     """A 32x32 two-tone square used as a repeating background. No gradients involved."""
     tile = Image.new("RGB", (32, 32), light)
@@ -685,7 +896,9 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
 *:focus-visible { outline: 2px solid var(--accent) !important; outline-offset: 2px; }
 iframe { border: 0; color-scheme: normal; }
 
-.app-head h1 { font-size: 1.9rem; line-height: 1.15; margin: .2rem 0 .35rem; padding: 0; font-weight: 700; color: var(--text); }
+.app-head h1 { font-size: 1.9rem; line-height: 1.15; margin: .2rem 0 .35rem; padding: 0; font-weight: 700;
+               color: var(--text); display: flex; align-items: center; }
+.app-head h1 .tag { background: var(--tag-bg); color: var(--tag-ink); padding: .06em .4em; border-radius: 6px; margin-right: .28em; }
 .progress { display: none; }
 .intro { margin: 0 0 1.1rem; color: var(--muted) !important; max-width: 60ch; }
 
@@ -725,12 +938,14 @@ iframe { border: 0; color-scheme: normal; }
   .demo .bar { animation: wipe-bar var(--sweep) linear infinite; }
 }
 
-.dock { position: fixed; left: 50%; transform: translateX(-50%); z-index: 1001; display: flex; gap: 10px;
-        bottom: calc(40px + env(safe-area-inset-bottom, 0px)); padding: 6px; background: var(--surface);
-        border: 1px solid var(--border); border-radius: 10px; }
-.dock-btn { width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center;
-            background: transparent; color: var(--text) !important; border: 1px solid var(--border); border-radius: 8px;
-            cursor: pointer; padding: 0; text-decoration: none; }
+.dock { position: fixed; left: 50%; transform: translateX(-50%); z-index: 1001; display: flex; gap: 16px;
+        bottom: calc(42px + env(safe-area-inset-bottom, 0px)); }
+.dock-btn { box-sizing: border-box; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center;
+            background: var(--surface); color: var(--text) !important; border: 1px solid var(--border); border-radius: 12px;
+            cursor: pointer; padding: 0; text-decoration: none; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  .dock-btn { background: color-mix(in srgb, var(--surface) 55%, transparent); }
+}
 .dock-btn:hover { border-color: var(--accent); }
 .dock-btn svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8;
                 stroke-linecap: round; stroke-linejoin: round; }
@@ -755,7 +970,7 @@ iframe { border: 0; color-scheme: normal; }
   .app-footer { font-size: 11px; gap: 8px; padding-left: 6px; padding-right: 6px; min-height: 30px; }
   .app-footer nav { gap: 8px; }
   .app-footer a { padding: 8px 4px; }
-  .dock { bottom: calc(38px + env(safe-area-inset-bottom, 0px)); }
+  .dock { bottom: calc(40px + env(safe-area-inset-bottom, 0px)); }
 
   .block-container { padding-top: 64px !important; }
   .app-head { position: fixed; top: 0; left: 0; right: 0; z-index: 999; background: var(--bg);
@@ -772,6 +987,7 @@ iframe { border: 0; color-scheme: normal; }
 """
 
 
+@lru_cache(maxsize=1)   # built once per server start, not on every click
 def build_css() -> str:
     """All page CSS: theme variables, layout, the animation and the desktop scrollbar."""
     keyframes, total = sweep_keyframes()
@@ -789,7 +1005,7 @@ ICON_SHARE = ('<svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx
 
 def header_html() -> str:
     """Title and a scroll-progress bar (the bar shows on phones only)."""
-    return ('<div class="app-head"><h1>Background Remover</h1>'
+    return ('<div class="app-head"><h1><span class="tag">A2A</span>BG.Remove</h1>'
             '<div class="progress"><i></i></div></div>'
             '<p class="intro">Remove the background from any photo. Upload one, paste one or take a '
             'picture, then download a clean transparent PNG.</p>')
@@ -941,6 +1157,12 @@ UI_HTML = r"""<!doctype html>
 
   .opts { max-width:920px; margin:0 auto; }
   .lbl { font-size:14px; color:var(--muted); margin:10px 0 6px; display:block; }
+  .slider { position:relative; padding:28px 14px 0; box-sizing:border-box; }
+  .ticks { position:absolute; left:14px; right:14px; top:0; height:26px; }
+  .tick { position:absolute; top:0; transform:translateX(-50%); background:none; border:0; padding:2px 6px;
+          color:var(--muted); cursor:pointer; font-size:14px; }
+  .tick.on { color:var(--text); font-weight:700; }
+  input[type=range] { width:100%; margin:0; height:28px; accent-color:var(--accent); cursor:pointer; background:transparent; }
   .grid4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; }
   .grid4 .btn { width:100%; min-height:44px; }
   .grid4.tg .btn { font-size:13px; }
@@ -999,7 +1221,7 @@ UI_HTML = r"""<!doctype html>
   document.body.appendChild(fileInput);
 
   // =========================== intake: the photo box ===========================
-  const intake = { chooser:false, camera:false, facing:"user", loading:false, stream:null, msg:"", lastPreview:null, lastError:null, pick:null };
+  const intake = { camRatio:4/3, chooser:false, camera:false, facing:"user", loading:false, stream:null, msg:"", lastPreview:null, lastError:null, pick:null };
 
   function stopCamera() { if (intake.stream) { intake.stream.getTracks().forEach(t => t.stop()); intake.stream = null; } }
 
@@ -1052,7 +1274,16 @@ UI_HTML = r"""<!doctype html>
       intake.stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: intake.facing }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
       const video = document.getElementById("video");
-      if (video) { video.srcObject = intake.stream; video.classList.toggle("mirror", intake.facing === "user"); }
+      if (video) {
+        video.srcObject = intake.stream; video.classList.toggle("mirror", intake.facing === "user");
+        video.addEventListener("loadedmetadata", () => {     // match the box to the camera's real shape
+          if (video.videoWidth && video.videoHeight) {
+            intake.camRatio = video.videoWidth / video.videoHeight;
+            const box = document.getElementById("box"); if (box) box.style.cssText = boxStyle(intake.camRatio);
+            resize();
+          }
+        }, { once:true });
+      }
     } catch (err) {
       intake.camera = false; intake.msg = "The camera could not be opened. Allow camera access in your browser, or use Upload photo.";
       renderIntake();
@@ -1070,9 +1301,17 @@ UI_HTML = r"""<!doctype html>
     setValue({ image: canvas.toDataURL("image/jpeg", 0.92), name: "camera-photo", n: Date.now() + "-" + count });
   }
 
+  // The box takes the shape of the photo, so there is never empty checkerboard around it.
+  function boxStyle(ratio) {
+    const width = Math.round(Math.min(520, 600 * ratio));
+    return 'width:min(100%,' + width + 'px);aspect-ratio:' + ratio + ';';
+  }
+
   function renderIntake() {
     const hasPhoto = !!args.preview;
-    let html = '<div class="box' + (intake.camera ? ' cam' : '') + '" id="box" tabindex="0">';
+    const photoRatio = (args.pw && args.ph) ? args.pw / args.ph : 1;
+    const style = intake.camera ? boxStyle(intake.camRatio) : (hasPhoto && !intake.chooser ? boxStyle(photoRatio) : '');
+    let html = '<div class="box' + (intake.camera ? ' cam' : '') + '" id="box" tabindex="0" style="' + style + '">';
     if (intake.camera) {
       html += '<video id="video" autoplay playsinline muted></video><div class="camrow">' +
         '<button class="btn sm' + (intake.facing === "user" ? ' on' : '') + '" data-act="front">Front</button>' +
@@ -1136,9 +1375,12 @@ UI_HTML = r"""<!doctype html>
     if (opt.pending && (args.done || 0) >= opt.pending) opt.pending = 0;
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
                      ["refine", "Refine hair and fur edges"], ["smart", "Smart cutout"]];
-    let html = '<div class="opts"><span class="lbl">Upscale</span><div class="grid4" role="group" aria-label="Upscale">';
-    [1, 2, 3, 4].forEach(n => { html += '<button class="btn' + (opt.upscale === n ? ' on' : '') + '" data-up="' + n + '">' + n + 'x</button>'; });
-    html += '</div><span class="lbl">Finishing</span><div class="grid4 tg" role="group" aria-label="Finishing">';
+    let html = '<div class="opts"><span class="lbl">Upscale</span><div class="slider"><div class="ticks">';
+    [1, 2, 3, 4].forEach(n => {
+      html += '<button class="tick' + (opt.upscale === n ? ' on' : '') + '" data-up="' + n + '" style="left:calc(8px + (100% - 16px) * ' + ((n - 1) / 3) + ')">' + n + 'x</button>';
+    });
+    html += '</div><input type="range" id="up" min="1" max="4" step="1" value="' + opt.upscale + '" aria-label="Upscale"></div>' +
+            '<span class="lbl">Finishing</span><div class="grid4 tg" role="group" aria-label="Finishing">';
     toggles.forEach(([key, label]) => { html += '<button class="btn' + (opt[key] ? ' on' : '') + '" data-tg="' + key + '" aria-pressed="' + opt[key] + '">' + label + '</button>'; });
     html += '</div>';
     if (args.ai) {
@@ -1150,7 +1392,12 @@ UI_HTML = r"""<!doctype html>
     const disabled = !args.has_photo || opt.pending;
     html += '<button class="btn primary run" data-run="1"' + (disabled ? ' disabled' : '') + '>' + (opt.pending ? 'Working...' : 'Remove background') + '</button></div>';
     root.innerHTML = html;
-    root.querySelectorAll("[data-up]").forEach(b => b.addEventListener("click", () => { opt.upscale = +b.getAttribute("data-up"); emitOpts(); renderOpts(); }));
+    const slider = document.getElementById("up");
+    const showUp = () => root.querySelectorAll(".tick").forEach(t => t.classList.toggle("on", +t.getAttribute("data-up") === opt.upscale));
+    slider.addEventListener("input", () => { opt.upscale = +slider.value; showUp(); });
+    slider.addEventListener("change", () => { opt.upscale = +slider.value; showUp(); emitOpts(); });
+    root.querySelectorAll(".tick").forEach(t => t.addEventListener("click", () => {
+      opt.upscale = +t.getAttribute("data-up"); slider.value = opt.upscale; showUp(); emitOpts(); }));
     root.querySelectorAll("[data-tg]").forEach(b => b.addEventListener("click", () => { const k = b.getAttribute("data-tg"); opt[k] = !opt[k]; emitOpts(); renderOpts(); }));
     const desc = document.getElementById("desc");
     if (desc) {
@@ -1216,7 +1463,7 @@ UI_HTML = r"""<!doctype html>
     const share = () => {
       let url = ""; try { url = window.top.location.href; } catch (e) { try { url = win.location.href; } catch (e2) {} }
       url = url.split("#")[0];
-      if (navigator.share) { navigator.share({ title:"Background Remover", text:"Remove the background from any photo.", url:url }).catch(() => {}); return; }
+      if (navigator.share) { navigator.share({ title:"A2A BG.Remove", text:"Remove the background from any photo.", url:url }).catch(() => {}); return; }
       const copied = () => toast("Link copied");
       if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(copied).catch(() => toast(url));
       else toast(url);
@@ -1294,13 +1541,13 @@ def handle_new_photo(shot) -> None:
     try:
         if raw is None:
             raise ImageReadError("The picture could not be read. Please try again.")
-        preview = make_input_preview(raw)
+        preview, preview_w, preview_h = make_input_preview(raw)
     except ImageReadError as exc:
         state["photo_error"] = str(exc)
         st.rerun()
         return
     state.update(photo=raw, photo_name=str(shot.get("name") or "photo"), preview_uri=preview,
-                 photo_error=None, result=None, show_bg=False, run_error=None)
+                 preview_w=preview_w, preview_h=preview_h, photo_error=None, result=None, show_bg=False, run_error=None)
     st.rerun()
 
 
@@ -1338,8 +1585,8 @@ def render_results(ui) -> None:
     """Preview, download and the optional new background."""
     state = st.session_state
     result = state["result"]
-    original_uri = data_uri(result["original_preview"], "image/jpeg")
-    result_uri = data_uri(result["result_preview"], "image/png")
+    original_uri = result["original_uri"]      # built once when the result was made
+    result_uri = result["result_uri"]
 
     st.markdown('<div class="section-title">Result</div>', unsafe_allow_html=True)
     st.markdown('<div class="note">Preview background</div>', unsafe_allow_html=True)
@@ -1403,6 +1650,7 @@ def render_app() -> None:
     state = st.session_state
     state.setdefault("last_run", 0)
     state.setdefault("done", 0)
+    model_store()   # starts loading the default model in the background right away
 
     st.markdown(f"<style>{build_css()}</style>", unsafe_allow_html=True)
     st.markdown(header_html() + dock_html(), unsafe_allow_html=True)
@@ -1411,8 +1659,8 @@ def render_app() -> None:
 
     hero_slot = st.empty()   # filled once the controls have appeared
 
-    shot = ui(kind="intake", preview=state.get("preview_uri"), error=state.get("photo_error"),
-              key="intake", default=None)
+    shot = ui(kind="intake", preview=state.get("preview_uri"), pw=state.get("preview_w"), ph=state.get("preview_h"),
+              error=state.get("photo_error"), key="intake", default=None)
     handle_new_photo(shot)
 
     opts = ui(kind="options", has_photo=bool(state.get("photo")), ai=ai_available(),
@@ -1433,7 +1681,7 @@ def render_app() -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Background Remover", layout="centered", initial_sidebar_state="collapsed")
+    st.set_page_config(page_title="A2A BG.Remove", layout="centered", initial_sidebar_state="collapsed")
     render_app()
 
 

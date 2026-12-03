@@ -1,4 +1,4 @@
-# Background Remover
+# A2A BG.Remove
 
 A web app that removes the background from any photo and returns a clean, enhanced, true transparent PNG. It keeps what should stay in the picture, and it can follow a plain-language description such as "remove the plant on the left and keep my shoes".
 
@@ -9,7 +9,7 @@ A web app that removes the background from any photo and returns a clean, enhanc
 - **Any common image format.** JPG, JPEG, PNG, WEBP, BMP, GIF, TIFF and HEIC are accepted. CMYK, palette, grayscale and 16-bit images are converted automatically, and EXIF rotation is corrected.
 - **No unnecessary rejections.** Large photos are scaled to a safe working size instead of being refused. Damaged files produce a readable message.
 - **Smart cutout.** The app checks what the background model removed and brings back parts of the subject that belong to it, such as trousers, shoes and bags. Written instructions tell it what to remove or what to keep.
-- **Enhanced output.** Upscaling from 1x to 4x, sharpening, colour correction and edge cleanup are applied to the colour layer and the transparency mask separately to avoid halos. Optional hair and fur refinement is available.
+- **Clean, enhanced output.** Edges are cleaned of the old background colour, stray specks and pin-holes are removed, and the picture is sharpened and colour-corrected automatically. An upscale slider goes from 1x to 4x. Optional hair and fur refinement is available.
 - **Transparent RGBA PNG.** The download is always a true RGBA file with an alpha channel.
 - **Easy inputs.** Upload, drag and drop, paste with Ctrl+V, or take a picture with the selfie or back camera.
 - **Preview.** Compare the original with the result on a checkerboard, a dark background, a colour or your own picture.
@@ -64,7 +64,7 @@ Without a key the app still works. It then uses a people-specific model to keep 
 ## Usage
 
 1. Add a photo with **Upload photo**, **Paste here** or **Camera**, or drop one onto the box.
-2. Choose the upscale size and the finishing options.
+2. Drag the upscale slider (1x to 4x) and choose the finishing options.
 3. Optionally describe what to remove or keep.
 4. Press **Remove background**.
 5. Check the result against the checkerboard, dark, colour or picture preview.
@@ -76,7 +76,7 @@ The app deploys to [Streamlit Community Cloud](https://streamlit.io/cloud) direc
 
 ## Privacy and security
 
-- Photos are processed in memory and are not written to disk or stored by this app.
+- Photos are processed in memory and are not written to disk or stored by this app. Results are kept only for the open browser session.
 - When Smart cutout is switched on and a key is configured, a reduced copy of the photo (at most 1024 px on the long side) is sent to Google for analysis. Turning Smart cutout off keeps the photo on the server. Google's terms for the free tier of the Gemini API allow it to use submitted content to improve its products, so use a paid key if that matters for your users.
 - The API key is read on the server only and never reaches the browser. It is stored in Streamlit secrets and excluded from Git.
 - Only valid image data is accepted, files are decoded with Pillow, and SVG and other non-image files are rejected.
