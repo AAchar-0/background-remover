@@ -1,20 +1,20 @@
 # Background Remover
 
-A web app that removes the background from any photo and returns a clean, enhanced, true transparent PNG. Upload an image, drop one onto the page, paste one from your clipboard, or take a picture with your camera.
+A web app that removes the background from any photo and returns a clean, enhanced, true transparent PNG. It keeps what should stay in the picture, and it can follow a plain-language description such as "remove the plant on the left and keep my shoes".
 
-[**Live app**](https://background-remover.streamlit.app)
+**Live app:** https://anade-background-remover.streamlit.app
 
 ## Features
 
 - **Any common image format.** JPG, JPEG, PNG, WEBP, BMP, GIF, TIFF and HEIC are accepted. CMYK, palette, grayscale and 16-bit images are converted automatically, and EXIF rotation is corrected.
-- **No unnecessary rejections.** Large photos are scaled to a safe working size instead of being refused. Damaged files produce a readable message rather than an error screen.
-- **Clean cutouts.** Several background removal models are available through [rembg](https://github.com/danielgatis/rembg), with optional edge refinement for hair and fur.
-- **Enhanced output.** Upscaling up to 4x, sharpening, colour correction and edge cleanup are applied to the colour layer and the transparency mask separately to avoid halos.
+- **No unnecessary rejections.** Large photos are scaled to a safe working size instead of being refused. Damaged files produce a readable message.
+- **Smart cutout.** The app checks what the background model removed and brings back parts of the subject that belong to it, such as trousers, shoes and bags. Written instructions tell it what to remove or what to keep.
+- **Enhanced output.** Upscaling from 1x to 4x, sharpening, colour correction and edge cleanup are applied to the colour layer and the transparency mask separately to avoid halos. Optional hair and fur refinement is available.
 - **Transparent RGBA PNG.** The download is always a true RGBA file with an alpha channel.
-- **Easy inputs.** Browse, drag and drop, paste with Ctrl+V, selfie (front) camera or back camera.
-- **Preview.** Compare the original with the result on a checkerboard or dark background.
-- **Change the background.** Place the cutout on a solid colour or on any image you browse for, and download the result.
-- **Private by design.** Photos are processed in memory and are not stored.
+- **Easy inputs.** Upload, drag and drop, paste with Ctrl+V, or take a picture with the selfie or back camera.
+- **Preview.** Compare the original with the result on a checkerboard, a dark background, a colour or your own picture.
+- **Change the background.** Place the cutout on a colour or a picture you browse for, and download the result.
+- **Light and dark themes.** The device theme is used by default and can be switched with the button at the bottom of the page.
 
 ## Getting started
 
@@ -27,8 +27,8 @@ A web app that removes the background from any photo and returns a clean, enhanc
 ### Install
 
 ```bash
-git clone https://github.com/your-username/your-repo-name.git
-cd your-repo-name
+git clone https://github.com/AAchar-0/background-remover.git
+cd background-remover
 python -m venv .venv
 ```
 
@@ -49,35 +49,37 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The app opens at `http://localhost:8501`. The first photo downloads the selected model once, so it takes a little longer.
+The app opens at `http://localhost:8501`. The first photo downloads the model once, so it takes a little longer.
+
+## Smart cutout and written instructions
+
+Parts of Smart cutout use an online image-analysis service (the Google Gemini API). It is optional.
+
+1. Create an API key in Google AI Studio.
+2. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and put the key inside the quotes.
+3. On Streamlit Community Cloud, open the app's settings, choose **Secrets** and paste the same line.
+
+Without a key the app still works. It then uses a people-specific model to keep clothing and legs, and the description box is hidden.
 
 ## Usage
 
-1. Choose a photo source: upload, drag and drop, paste, or camera.
-2. Open **Quality settings** if you want a different model, upscale factor or edge options.
-3. Check the result against the checkerboard or dark preview.
-4. Select **Download PNG** to save the transparent image.
-5. Optionally switch on **Change background**, choose a colour or browse for an image, and download the new version.
-
-### Models
-
-| Model | Best for |
-| --- | --- |
-| Balanced detail (default) | General photos |
-| Standard | General photos, smaller download |
-| People and portraits | Photos of people |
-| Fast and light | Low-memory computers and free hosting |
-| Highest quality | Difficult images, when speed does not matter |
+1. Add a photo with **Upload photo**, **Paste here** or **Camera**, or drop one onto the box.
+2. Choose the upscale size and the finishing options.
+3. Optionally describe what to remove or keep.
+4. Press **Remove background**.
+5. Check the result against the checkerboard, dark, colour or picture preview.
+6. Press **Download PNG**, or **Change background** to place the cutout on a new background first.
 
 ## Deployment
 
-The app deploys to [Streamlit Community Cloud](https://streamlit.io/cloud) directly from a GitHub repository. Set the main file to `app.py` and choose Python 3.11 or 3.12. Free hosting has limited memory, so the lighter models are recommended there.
+The app deploys to [Streamlit Community Cloud](https://streamlit.io/cloud) directly from a GitHub repository. Set the main file to `app.py` and choose Python 3.12. Free hosting has limited memory, so very large photos may need a smaller upscale setting.
 
 ## Privacy and security
 
-- Uploaded, pasted and camera images are processed in memory and are not written to disk or stored.
-- No accounts, databases, API keys or secrets are used.
-- Only valid image data is accepted. Files are decoded with Pillow, and SVG and other non-image files are rejected.
+- Photos are processed in memory and are not written to disk or stored by this app.
+- When Smart cutout is switched on and a key is configured, a reduced copy of the photo (at most 1024 px on the long side) is sent to Google for analysis. Turning Smart cutout off keeps the photo on the server. Google's terms for the free tier of the Gemini API allow it to use submitted content to improve its products, so use a paid key if that matters for your users.
+- The API key is read on the server only and never reaches the browser. It is stored in Streamlit secrets and excluded from Git.
+- Only valid image data is accepted, files are decoded with Pillow, and SVG and other non-image files are rejected.
 - Pictures above 200 million pixels are refused to protect the server from memory exhaustion.
 - User-supplied file names are never inserted into the page, and download names are sanitised.
 - Dependencies are monitored through Dependabot. Report a vulnerability by opening a private security advisory on the repository's Security tab.
@@ -85,12 +87,14 @@ The app deploys to [Streamlit Community Cloud](https://streamlit.io/cloud) direc
 ## Project structure
 
 ```
-app.py                  The whole application
-requirements.txt        Python dependencies
-assets/demo.jpg         Example photo shown on the home page
-.streamlit/config.toml  Upload limit and theme colour
-CITATION.cff            Citation metadata
-LICENSE                 MIT License
+app.py                              The whole application
+requirements.txt                    Python dependencies
+assets/demo.jpg                     Example photo shown on the home page
+assets/demo_cutout.png              Its cutout, used by the animation
+.streamlit/config.toml              Interface settings
+.streamlit/secrets.toml.example     Template for the optional API key
+CITATION.cff                        Citation metadata
+LICENSE                             MIT License
 ```
 
 ## License
@@ -101,12 +105,12 @@ The example photo in the `assets` folder is not part of the licensed software an
 
 ### Third-party software
 
-This project builds on Streamlit, rembg, Pillow, NumPy, pillow-heif and the pretrained models that rembg downloads. Each has its own license, which you should review before commercial use.
+This project builds on Streamlit, rembg, Pillow, NumPy, OpenCV, pillow-heif and the pretrained models that rembg downloads. Each has its own license, which you should review before commercial use.
 
 ## Author
 
-Anade A'Acharo
+Anade A’Acharo
 
-- [Portfolio](https://aachar-0.github.io/)
-- [LinkedIn](https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/)
-- [Source code](https://github.com/AAchar-0/background-remover)
+- Portfolio: https://aachar-0.github.io/
+- LinkedIn: https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/
+- Source code: https://github.com/AAchar-0/background-remover

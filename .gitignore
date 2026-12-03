@@ -5,3 +5,4 @@ venv/
 .env
 .vscode/
 .DS_Store
+.streamlit/secrets.toml

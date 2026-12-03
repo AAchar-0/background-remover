@@ -1,8 +1,8 @@
-[server]
-maxUploadSize = 200
-
 [browser]
 gatherUsageStats = false
 
+[client]
+toolbarMode = "minimal"
+
 [theme]
-primaryColor = "#1f6feb"
+primaryColor = "#0f766e"
