@@ -2,7 +2,7 @@
 
 A web app that removes the background from any photo and returns a clean, enhanced, true transparent PNG. It keeps what should stay in the picture, and it can follow a plain-language description such as "remove the plant on the left and keep my shoes".
 
-**Live app:** https://anade-background-remover.streamlit.app
+**Live app:** [background-remover](https://anade-background-remover.streamlit.app)
 
 ## Features
 
@@ -111,6 +111,6 @@ This project builds on Streamlit, rembg, Pillow, NumPy, OpenCV, pillow-heif and 
 
 Anade A’Acharo
 
-- Portfolio: https://aachar-0.github.io/
-- LinkedIn: https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/
-- Source code: https://github.com/AAchar-0/background-remover
+- Portfolio: [aachar-0.github.io](https://aachar-0.github.io/)
+- LinkedIn: [linkedin.com](https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/)
+- Source code: [source-code](https://github.com/AAchar-0/background-remover)
