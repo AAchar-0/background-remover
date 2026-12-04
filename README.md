@@ -2,14 +2,15 @@
 
 A web app that removes the background from any photo and returns a clean, enhanced, true transparent PNG. It keeps what should stay in the picture, and it can follow a plain-language description such as "remove the plant on the left and keep my shoes".
 
-**Live app:** [background-remover](https://anade-background-remover.streamlit.app)
+**Live app:** https://anade-background-remover.streamlit.app
 
 ## Features
 
 - **Any common image format.** JPG, JPEG, PNG, WEBP, BMP, GIF, TIFF and HEIC are accepted. CMYK, palette, grayscale and 16-bit images are converted automatically, and EXIF rotation is corrected.
 - **No unnecessary rejections.** Large photos are scaled to a safe working size instead of being refused. Damaged files produce a readable message.
 - **Smart cutout.** The app checks what the background model removed and brings back parts of the subject that belong to it, such as trousers, shoes and bags. Written instructions tell it what to remove or what to keep.
-- **Clean, enhanced output.** Edges are cleaned of the old background colour, stray specks and pin-holes are removed, and the picture is sharpened and colour-corrected automatically. An upscale slider goes from 1x to 4x. Optional hair and fur refinement is available.
+- **Three kinds of picture, each handled properly.** Photos are cut out by a model. Logos, icons and screenshots on a plain background have that background removed everywhere, including the holes inside shapes. Pictures that already have transparency keep it.
+- **Clean, enhanced output.** The edge is snapped to the true outline and cleaned of the old background colour, stray specks and pin-holes are removed, and the picture is sharpened and colour-corrected automatically. An upscale slider goes from 1x to 4x. An optional fine-detail pass (hair, fur and leaves) also clears background that shows through small gaps.
 - **Transparent RGBA PNG.** The download is always a true RGBA file with an alpha channel.
 - **Easy inputs.** Upload, drag and drop, paste with Ctrl+V, or take a picture with the selfie or back camera.
 - **Preview.** Compare the original with the result on a checkerboard, a dark background, a colour or your own picture.
@@ -61,6 +62,19 @@ Parts of Smart cutout use an online image-analysis service (the Google Gemini AP
 
 Without a key the app still works. It then uses a people-specific model to keep clothing and legs, and the description box is hidden.
 
+## Settings you can change
+
+These are optional environment variables. On Streamlit Community Cloud, add them as lines in the app's **Secrets**.
+
+| Name | What it does |
+| --- | --- |
+| `GEMINI_API_KEY` | Switches on Smart cutout and written instructions |
+| `GEMINI_MODEL` | Forces one Gemini model instead of choosing the newest available |
+| `BG_MODEL` | The background model: `u2netp` (smallest), `u2net` (light), `isnet-general-use` (more detail) |
+| `LOW_MEMORY` | `1` forces the small-server mode, `0` turns it off |
+
+Small servers are detected automatically. They use the lighter `u2net` model and smaller working sizes, and photos are processed at up to 1600 px instead of 2560 px.
+
 ## Usage
 
 1. Add a photo with **Upload photo**, **Paste here** or **Camera**, or drop one onto the box.
@@ -111,6 +125,6 @@ This project builds on Streamlit, rembg, Pillow, NumPy, OpenCV, pillow-heif and 
 
 Anade A’Acharo
 
-- Portfolio: [aachar-0.github.io](https://aachar-0.github.io/)
-- LinkedIn: [linkedin.com](https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/)
-- Source code: [source-code](https://github.com/AAchar-0/background-remover)
+- Portfolio: https://aachar-0.github.io/
+- LinkedIn: https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/
+- Source code: https://github.com/AAchar-0/background-remover

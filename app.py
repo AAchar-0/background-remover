@@ -77,12 +77,8 @@ MODELS = {
     "Fast and light": "u2netp",
     "Highest quality (slow, large download)": "birefnet-general",
 }
-DEFAULT_MODEL = "isnet-general-use"
 
 # Instead of rejecting big pictures, the app quietly works at a safe size.
-MAX_WORK_SIDE = 2560       # longest side (pixels) fed to the model (it looks at 1024 anyway)
-OUTPUT_MAX_SIDE = 5000     # longest side (pixels) after upscaling
-MATTING_MAX_SIDE = 2400    # edge refinement is only used up to this size
 PREVIEW_SIDE = 1100        # longest side (pixels) of the on-screen previews
 AI_SIDE = 1024             # longest side (pixels) of the copy sent for analysis
 INSTRUCTION_MAX = 300      # longest accepted written instruction (characters)
@@ -90,6 +86,32 @@ INSTRUCTION_MAX = 300      # longest accepted written instruction (characters)
 APP_DIR = Path(__file__).resolve().parent
 DEMO_PHOTO = APP_DIR / "assets" / "demo.jpg"
 DEMO_CUTOUT = APP_DIR / "assets" / "demo_cutout.png"
+
+
+def detect_low_memory() -> bool:
+    """True on small servers (such as Streamlit Community Cloud), where memory runs out quickly.
+
+    Set the environment variable LOW_MEMORY to 0 or 1 to force the answer."""
+    forced = os.environ.get("LOW_MEMORY")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if APP_DIR.as_posix().startswith("/mount/src"):          # where Community Cloud keeps the app
+        return True
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(path).read_text().strip()
+            if raw.isdigit() and int(raw) < 3 * 1024 ** 3:    # a container limited to under 3 GB
+                return True
+        except OSError:
+            pass
+    return False
+
+
+# Small servers get a lighter model and smaller working sizes so the app stays inside its limits.
+LOW_MEMORY = detect_low_memory()
+DEFAULT_MODEL = os.environ.get("BG_MODEL") or ("u2net" if LOW_MEMORY else "isnet-general-use")
+MAX_WORK_SIDE = 1600 if LOW_MEMORY else 2560      # longest side (pixels) fed to the model
+OUTPUT_MAX_SIDE = 3200 if LOW_MEMORY else 5000    # longest side (pixels) after upscaling
 
 # Pillow warns above 100 million pixels and refuses above 200 million. Normal photos
 # are far below this. The limit stops a tiny crafted file from using all the memory.
@@ -206,7 +228,7 @@ def image_uri(img: Image.Image) -> str:
     """A compact data URI for on-screen previews: WebP keeps transparency at a fraction of PNG's size."""
     try:
         buffer = io.BytesIO()
-        img.save(buffer, format="WEBP", quality=88, method=4)
+        img.save(buffer, format="WEBP", lossless=True, quality=70, method=2)
         return data_uri(buffer.getvalue(), "image/webp")
     except (OSError, ValueError, KeyError):
         return data_uri(to_png_bytes(img), "image/png")
@@ -223,29 +245,182 @@ def data_uri(raw: bytes, mime: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
-def decontaminate(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
-    """Remove the old background colour from half-transparent edge pixels.
+def _box(values: np.ndarray, radius: int) -> np.ndarray:
+    import cv2
 
-    Edge pixels of a cutout still carry some of the colour that was behind them (a green or
-    beige fringe). Each one is replaced by the colour found just inside the subject."""
+    return cv2.boxFilter(values, -1, (2 * radius + 1, 2 * radius + 1), normalize=True,
+                         borderType=cv2.BORDER_REPLICATE)
+
+
+def guided_filter(guide: np.ndarray, source: np.ndarray, radius: int, eps: float) -> np.ndarray:
+    """Make `source` follow the edges of `guide` (He, Sun and Tang's guided filter).
+
+    Used to snap a soft, low-resolution mask onto the real edges of the picture."""
+    mean_g, mean_s = _box(guide, radius), _box(source, radius)
+    cov = _box(guide * source, radius) - mean_g * mean_s
+    var = _box(guide * guide, radius) - mean_g * mean_g
+    a = cov / (var + eps)
+    b = mean_s - a * mean_g
+    return _box(a, radius) * guide + _box(b, radius)
+
+
+def refine_alpha(rgb: Image.Image, alpha: Image.Image, fine: bool = False, shrink: float = 0.0) -> Image.Image:
+    """Sharpen the edge of the mask so it follows the true outline, with no haze.
+
+    Only a narrow band around the edge is changed. Everything clearly inside or outside keeps
+    its value, so nothing can leak into the rest of the picture."""
     try:
         import cv2
 
-        a = np.asarray(alpha, dtype=np.float32) / 255.0
-        colour = np.asarray(rgb, dtype=np.float32)
-        sigma = max(2, int(max(rgb.size) * 0.004))
-        core = (a > 0.97).astype(np.float32)              # solid interior of the subject
-        spread = cv2.GaussianBlur(colour * core[..., None], (0, 0), sigma)
-        weight = cv2.GaussianBlur(core, (0, 0), sigma)
-        inside = spread / np.maximum(weight[..., None], 1e-3)
-        t = (np.clip((0.97 - a) / 0.25, 0.0, 1.0) * (weight > 0.02))[..., None]   # edge pixels take the inside colour
-        return Image.fromarray(np.clip(colour * (1 - t) + inside * t, 0, 255).astype(np.uint8))
+        img = np.asarray(rgb, np.float32) / 255.0
+        a = np.asarray(alpha, np.float32) / 255.0
+        radius = max(2, int(max(rgb.size) * (0.002 if fine else 0.005)))
+        eps = 2e-5 if fine else 3e-4
+        refined = np.mean([guided_filter(img[..., c], a, radius, eps) for c in range(3)], axis=0)
+        refined = np.clip(refined, 0.0, 1.0)
+        refined = refined * refined * (3.0 - 2.0 * refined)       # S-curve: haze snaps to 0 or 1
+        if shrink > 0:                                            # pull the edge in a hair to drop leftover background
+            refined = np.clip((refined - shrink) / (1.0 - shrink), 0.0, 1.0)
+        solid = (a > 0.5).astype(np.uint8)
+        grow = 2 * radius + 2
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+        band = (cv2.dilate(solid, kernel) - cv2.erode(solid, kernel)) > 0
+        out = np.where(band, refined, a)
+        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
     except Exception:
-        return rgb   # cleaning the fringe is a bonus, never a reason to fail
+        return alpha          # refining is a bonus, never a reason to fail
 
 
-def clean_alpha(alpha: Image.Image) -> Image.Image:
-    """Remove tiny stray specks and fill tiny pin-holes so the cutout looks clean."""
+def estimate_foreground(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
+    """Work out the true colour of the subject right up to its edge (Blur-Fusion, Forte and Pitie).
+
+    Edge pixels of a photo are a mix of subject and old background. This replaces the mix with the
+    subject's own colour, which is what removes the light or coloured outline seen on dark backgrounds."""
+    try:
+        import cv2
+
+        img = np.asarray(rgb, np.float32) / 255.0
+        a2 = np.asarray(alpha, np.float32) / 255.0
+        a3 = a2[..., None]
+
+        def fuse(fore: np.ndarray, back: np.ndarray, size: int):
+            kernel = (size, size)
+            blur_a = cv2.blur(a2, kernel)[..., None]
+            blur_f = cv2.blur(fore * a3, kernel) / (blur_a + 1e-5)
+            blur_b = cv2.blur(back * (1.0 - a3), kernel) / ((1.0 - blur_a) + 1e-5)
+            result = blur_f + a3 * (img - a3 * blur_f - (1.0 - a3) * blur_b)
+            return np.clip(result, 0.0, 1.0), blur_b
+
+        longest = max(rgb.size)
+        fore, back = fuse(img, img, max(15, int(longest * 0.056)))
+        fore, _ = fuse(fore, back, max(3, int(longest * 0.005)))
+        return Image.fromarray((fore * 255 + 0.5).astype(np.uint8))
+    except Exception:
+        return rgb
+
+
+def carve_gaps(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
+    """Clear the background that shows through gaps inside the subject (between leaves, hair, wires).
+
+    A model works at low resolution, so gaps smaller than a few pixels are filled in. This looks at the
+    colours: a pixel inside the mask that matches the colours of the real background, and not the
+    colours of the subject, is made transparent. If the subject and the background share colours,
+    nothing is changed, so a blue shirt in front of a blue sky is never carved away."""
+    try:
+        import cv2
+
+        img = np.asarray(rgb, np.float32)
+        a = np.asarray(alpha, np.float32) / 255.0
+        height, width = a.shape
+        sure_bg = cv2.erode((a < 0.05).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        sure_fg = cv2.erode((a > 0.95).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        if sure_bg.sum() < 800 or sure_fg.sum() < 800:
+            return alpha
+        rng = np.random.RandomState(1)
+
+        def palette(mask: np.ndarray, clusters: int) -> np.ndarray:
+            ys, xs = np.nonzero(mask)
+            pick = rng.choice(len(ys), size=min(6000, len(ys)), replace=False)
+            samples = img[ys[pick], xs[pick]].astype(np.float32)
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.0)
+            _, labels, centres = cv2.kmeans(samples, clusters, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+            counts = np.bincount(labels.ravel(), minlength=clusters)
+            return centres[counts >= 0.01 * len(samples)]          # ignore tiny clusters
+
+        back, fore = palette(sure_bg, 8), palette(sure_fg, 10)
+        gap = np.sqrt(((back[:, None, :] - fore[None, :, :]) ** 2).sum(axis=2)).min()
+        if gap < 45.0:
+            return alpha                                            # colours overlap: too risky to carve
+        inside = cv2.dilate((a > 0.5).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        ys, xs = np.nonzero(inside & (a > 0.02))
+        pixels = img[ys, xs]
+        d_bg = np.sqrt(((pixels[:, None, :] - back[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+        d_fg = np.sqrt(((pixels[:, None, :] - fore[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+        # Carve a pixel only if it is clearly closer to the background colours than to the subject's.
+        weight = np.clip((d_fg / (d_bg + 1e-3) - 1.8) / 1.0, 0.0, 1.0) * (d_bg < 50.0)
+        out = a.copy()
+        out[ys, xs] = a[ys, xs] * (1.0 - weight)
+        return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
+    except Exception:
+        return alpha
+
+
+def existing_alpha(img: Image.Image) -> Image.Image | None:
+    """The picture's own transparency (as an RGBA image), if it really has some."""
+    has_alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
+    if not has_alpha:
+        return None
+    rgba = ImageOps.exif_transpose(img).convert("RGBA")
+    if float((np.asarray(rgba.getchannel("A")) < 250).mean()) < 0.005:
+        return None           # an alpha channel that is fully opaque is not real transparency
+    return rgba
+
+
+def detect_flat_background(rgb: Image.Image) -> tuple[int, int, int] | None:
+    """Return the background colour if this is a flat graphic (logo, icon, screenshot), else None.
+
+    A flat graphic has an even border and only a handful of colours. A photo never does, so photos
+    are left to the model."""
+    small = make_preview(rgb, 400)
+    arr = np.asarray(small)
+    edge = max(2, int(min(arr.shape[:2]) * 0.02))
+    border = np.concatenate([arr[:edge].reshape(-1, 3), arr[-edge:].reshape(-1, 3),
+                             arr[:, :edge].reshape(-1, 3), arr[:, -edge:].reshape(-1, 3)]).astype(np.int32)
+    colour = np.median(border, axis=0)
+    if float((np.abs(border - colour).max(axis=1) < 18).mean()) < 0.93:
+        return None
+    quantised = (arr >> 4).astype(np.int32)
+    codes = quantised[..., 0] * 256 + quantised[..., 1] * 16 + quantised[..., 2]
+    counts = np.bincount(codes.ravel(), minlength=4096)
+    busy_bins = int((counts >= 0.0002 * codes.size).sum())          # colours that matter
+    if busy_bins > 70 or float(np.sort(counts)[-14:].sum()) / codes.size < 0.82:
+        return None
+    return tuple(int(v) for v in colour)
+
+
+def key_out_flat_background(rgb: Image.Image, background: tuple[int, int, int]) -> tuple[Image.Image, Image.Image]:
+    """Remove a flat background everywhere, including the enclosed holes inside shapes.
+
+    The distance of each pixel from the background colour gives its transparency, and the background
+    is un-mixed from soft edges, so edges stay clean on any new background."""
+    import cv2
+
+    colour = np.asarray(rgb, np.float32)
+    back = np.array(background, np.float32)
+    distance = np.sqrt(((colour - back) ** 2).sum(axis=2))
+    size = max(3, int(max(rgb.size) * 0.004)) | 1
+    nearest = cv2.dilate(distance, np.ones((size, size), np.uint8))   # how far the pure subject colour is
+    alpha = np.clip((distance - 12.0) / np.maximum(nearest - 12.0, 1.0), 0.0, 1.0)
+    alpha[nearest < 45.0] = 0.0                                       # only noise near the background colour
+    safe = np.maximum(alpha, 0.2)[..., None]
+    fore = np.clip(back + (colour - back) / safe, 0, 255)             # C = a*F + (1-a)*B  solved for F
+    fore = np.where(alpha[..., None] >= 0.999, colour, fore)
+    return (Image.fromarray((alpha * 255 + 0.5).astype(np.uint8)),
+            Image.fromarray(fore.astype(np.uint8)))
+
+
+def clean_alpha(alpha: Image.Image, fill_holes: bool = True) -> Image.Image:
+    """Remove tiny stray specks and (optionally) fill tiny pin-holes so the cutout looks clean."""
     try:
         import cv2
 
@@ -267,20 +442,27 @@ def clean_alpha(alpha: Image.Image) -> Image.Image:
         small[1:] = stats2[1:, cv2.CC_STAT_AREA] < max(20, int(total * 0.0003))
         for edge_label in set(labels2[0, :]) | set(labels2[-1, :]) | set(labels2[:, 0]) | set(labels2[:, -1]):
             small[edge_label] = False                      # a region touching the border is real background
-        out[small[labels2] & (inverse == 1)] = 255         # tiny pin-holes inside the subject
+        if fill_holes:
+            out[small[labels2] & (inverse == 1)] = 255     # tiny pin-holes inside the subject
         return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
     except Exception:
         return alpha
 
 
-def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int,
-                  enhance: bool, trim_edges: bool) -> Image.Image:
-    """Clean the edge colours, upscale, sharpen and merge colour and transparency.
+def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int, enhance: bool,
+                  trim_edges: bool, refine_edges: bool = False, mode: str = "photo") -> Image.Image:
+    """Refine the edge, clean the edge colours, upscale, sharpen and merge colour and transparency.
 
-    Colour and transparency (alpha) are treated separately, which avoids the dark
-    halos that appear when see-through pixels are resized together with visible ones.
-    """
-    rgb = decontaminate(rgb, alpha)
+    mode "photo": a model made the mask, so it is snapped to the real edges and the colours are cleaned.
+    mode "flat" or "own": the mask is already exact (a flat graphic or a picture with its own
+    transparency), so it is only upscaled."""
+    photo = mode == "photo"
+    if photo and trim_edges:
+        alpha = refine_alpha(rgb, alpha)
+        if refine_edges:
+            alpha = refine_alpha(rgb, alpha, fine=True)           # a second, finer pass for hair and fur
+    if photo:
+        rgb = estimate_foreground(rgb, alpha)
     width, height = rgb.size
     scale = 1.0
     if upscale > 1:
@@ -288,16 +470,14 @@ def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int,
     if scale > 1.01:
         new_size = (round(width * scale), round(height * scale))
         rgb = rgb.resize(new_size, Image.Resampling.LANCZOS)
-        alpha = alpha.resize(new_size, Image.Resampling.BICUBIC)
-    if enhance:
+        alpha = alpha.resize(new_size, Image.Resampling.BICUBIC if photo else Image.Resampling.LANCZOS)
+    if enhance and photo:
         radius = 1.0 + 0.5 * max(scale - 1.0, 0.0)
         rgb = rgb.filter(ImageFilter.UnsharpMask(radius=radius, percent=80, threshold=2))
         rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
         rgb = ImageEnhance.Color(rgb).enhance(1.05)
-    if trim_edges:
-        alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))
     # A lambda is a tiny one-line function: drop faint specks, fill nearly solid areas.
-    alpha = alpha.point(lambda v: 0 if v < 8 else (255 if v > 247 else v))
+    alpha = alpha.point(lambda v: 0 if v < 6 else (255 if v > 249 else v))
     result = rgb.convert("RGBA")
     result.putalpha(alpha)
     return result
@@ -348,7 +528,7 @@ def load_session(store: dict, model_name: str):
         if model_name not in sessions:
             from rembg import new_session                # imported here so the page opens fast
 
-            if len(sessions) >= 2:                       # keep memory use low
+            if len(sessions) >= (1 if LOW_MEMORY else 2):   # keep memory use low
                 sessions.pop(next(iter(sessions)))
             sessions[model_name] = new_session(model_name)
         return sessions[model_name]
@@ -376,7 +556,7 @@ def ai_available() -> bool:
 
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-GEMINI_FALLBACK = ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash")
+GEMINI_FALLBACK = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash")
 
 AI_PROMPT = """You prepare a photo for background removal. Read the user's instruction carefully.
 The user's instruction (may be empty): "{instruction}"
@@ -432,18 +612,31 @@ def available_models(key: str) -> tuple[str, ...]:
     return tuple(names[:4]) or GEMINI_FALLBACK
 
 
-def _explain(codes: list[int]) -> str:
-    """Turn the list of error codes into a plain sentence."""
+def _error_reason(exc: urllib.error.HTTPError) -> str:
+    """The service's own short reason for an error (never contains the key)."""
+    try:
+        error = json.loads(exc.read().decode("utf-8", "replace")).get("error", {})
+        for detail in error.get("details", []):
+            if isinstance(detail, dict) and detail.get("reason"):
+                return str(detail["reason"])
+        return str(error.get("status") or exc.code)
+    except Exception:
+        return str(exc.code)
+
+
+def _explain(codes: list[int], reasons: list[str]) -> str:
+    """Turn the error codes into a plain sentence the owner can act on."""
+    shown = ", ".join(sorted(set(reasons))[:3])
     if 429 in codes:
-        return "the free limit was reached, please try again in a minute"
+        return f"the free limit was reached, please try again in a minute ({shown})"
     if codes and all(code in (401, 403) for code in codes):
-        return "the key was rejected"
+        return (f"the key was not accepted ({shown}); create a fresh key in Google AI Studio "
+                "and make sure the Gemini API is allowed for that project")
     if 404 in codes:
-        return "no suitable model was found"
+        return f"no suitable model was found ({shown})"
     if codes and all(code == 0 for code in codes):
         return "the service gave an empty answer"
-    shown = "/".join(str(code) for code in sorted(set(codes)) if code)
-    return f"the service returned an error {shown}".strip()
+    return f"the service returned an error ({shown})"
 
 
 def _gemini_call(key: str, jpeg: bytes, prompt: str) -> str:
@@ -453,6 +646,7 @@ def _gemini_call(key: str, jpeg: bytes, prompt: str) -> str:
     chosen = get_secret("GEMINI_MODEL")
     models = ([chosen] if chosen else []) + list(available_models(key))
     codes: list[int] = []
+    reasons: list[str] = []
     for model in models:
         # Newer models take a thinking "level", 2.5 takes a "budget"; fall back to neither.
         for thinking in ({"thinkingBudget": 0} if "2.5" in model else {"thinkingLevel": "minimal"}, None):
@@ -469,25 +663,26 @@ def _gemini_call(key: str, jpeg: bytes, prompt: str) -> str:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                if exc.code == 401:
-                    raise AIUnavailable("the key was rejected") from exc
                 codes.append(exc.code)
+                reasons.append(_error_reason(exc))
                 if exc.code == 400 and thinking:
                     continue          # this model does not accept that thinking setting
-                break                 # unknown model, no access or busy: try the next model
+                break                 # no access to this model, or busy: try the next model
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 raise AIUnavailable("the service could not be reached") from exc
             try:
                 texts = [p.get("text", "") for p in payload["candidates"][0]["content"]["parts"]]
             except (KeyError, IndexError, TypeError):
                 codes.append(0)
+                reasons.append("empty")
                 break
             answer = "".join(texts).strip()
             if answer:
                 return answer
             codes.append(0)
+            reasons.append("empty")
             break
-    raise AIUnavailable(_explain(codes))
+    raise AIUnavailable(_explain(codes, reasons))
 
 
 def parse_items(text: str) -> list[dict]:
@@ -712,6 +907,8 @@ def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tupl
             notes.append(f"Smart cutout hit a problem ({type(exc).__name__}), so the standard method was used.")
     elif instruction:
         notes.append("Written instructions are not switched on for this app yet, so only the standard method was used.")
+    if LOW_MEMORY:
+        return alpha, notes       # a second model would not fit on a small server
     try:
         return local_person_union(rgb, alpha), notes
     except Exception:
@@ -720,37 +917,50 @@ def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tupl
 
 def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim_edges: bool,
                  refine_edges: bool, smart: bool, instruction: str) -> dict:
-    """Full pipeline: decode, normalize, remove background, adjust, clean, enhance, encode."""
+    """Full pipeline: decode, find the subject, refine, enhance, encode.
+
+    Three kinds of picture are handled differently:
+      own   - a picture that already has real transparency: it is kept and cleaned.
+      flat  - a logo, icon or screenshot on a plain background: the background is removed
+              everywhere, including holes inside shapes.
+      photo - everything else: the model finds the subject, then the edge is snapped to the picture."""
     from rembg import remove
 
-    rgb = cap_long_side(normalize(open_image(data)), MAX_WORK_SIDE)
-    session = get_session(model_name)
+    image = open_image(data)
     notes: list[str] = []
+    original = cap_long_side(normalize(image), MAX_WORK_SIDE)   # the picture as the viewer saw it
+    own = existing_alpha(image)
+    if own is not None:
+        own = cap_long_side(own, MAX_WORK_SIDE)
+        rgb, alpha, mode = own.convert("RGB"), own.getchannel("A"), "own"
+        notes.append("This picture already had a transparent background, so it was kept and cleaned.")
+    else:
+        rgb = original
+        flat = detect_flat_background(rgb)
+        keyed = key_out_flat_background(rgb, flat) if flat is not None else None
+        if keyed is not None and int(np.asarray(keyed[0]).max()) > 8:   # a blank page has nothing to keep
+            alpha, rgb = keyed
+            mode = "flat"
+            notes.append("A plain background was found and removed everywhere, including inside shapes.")
+        else:
+            mode = "photo"
+            cut = remove(rgb, session=get_session(model_name), post_process_mask=False)
+            alpha = cut.getchannel("A")
+            if smart:   # the description only applies when smart cutout is switched on
+                alpha, extra = smart_adjust(rgb, alpha, instruction)
+                notes.extend(extra)
+            if refine_edges:                    # the fine-detail pass: also clear gaps between leaves and hair
+                alpha = carve_gaps(rgb, alpha)
+            alpha = clean_alpha(alpha, fill_holes=not refine_edges)   # carved gaps must stay open
 
-    use_matting = refine_edges and max(rgb.size) <= MATTING_MAX_SIDE
-    try:
-        cut = remove(rgb, session=session, alpha_matting=use_matting,
-                     alpha_matting_foreground_threshold=240, alpha_matting_background_threshold=10,
-                     alpha_matting_erode_size=10, post_process_mask=True)
-    except Exception:
-        if not use_matting:
-            raise
-        cut = remove(rgb, session=session, post_process_mask=True)
-        notes.append("Edge refinement was skipped for this photo.")
-    alpha = cut.getchannel("A")
-
-    if smart:   # the description only applies when smart cutout is switched on
-        alpha, extra = smart_adjust(rgb, alpha, instruction)
-        notes.extend(extra)
-    alpha = clean_alpha(alpha)
-
-    final = finish_cutout(rgb, alpha, upscale, enhance, trim_edges)
+    final = finish_cutout(rgb, alpha, upscale, enhance, trim_edges, refine_edges, mode)
     return {
         "png": to_png_bytes(final),
-        "result_uri": image_uri(make_preview(final)),
-        "original_uri": data_uri(to_jpeg_bytes(make_preview(rgb), 82), "image/jpeg"),
+        "result_uri": image_uri(make_preview(final, 1000)),
+        "original_uri": data_uri(to_jpeg_bytes(make_preview(original), 82), "image/jpeg"),
         "size": final.size,
         "notes": notes,
+        "mode": mode,
     }
 
 
@@ -1374,7 +1584,7 @@ UI_HTML = r"""<!doctype html>
   function renderOpts() {
     if (opt.pending && (args.done || 0) >= opt.pending) opt.pending = 0;
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
-                     ["refine", "Refine hair and fur edges"], ["smart", "Smart cutout"]];
+                     ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"]];
     let html = '<div class="opts"><span class="lbl">Upscale</span><div class="slider"><div class="ticks">';
     [1, 2, 3, 4].forEach(n => {
       html += '<button class="tick' + (opt.upscale === n ? ' on' : '') + '" data-up="' + n + '" style="left:calc(8px + (100% - 16px) * ' + ((n - 1) / 3) + ')">' + n + 'x</button>';
