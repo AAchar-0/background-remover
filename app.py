@@ -29,6 +29,7 @@ import os
 import re
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -82,6 +83,7 @@ MODELS = {
 PREVIEW_SIDE = 1100        # longest side (pixels) of the on-screen previews
 AI_SIDE = 1024             # longest side (pixels) of the copy sent for analysis
 INSTRUCTION_MAX = 300      # longest accepted written instruction (characters)
+ALPHA_FLOOR = 32           # opacity below this (out of 255) is treated as empty
 
 APP_DIR = Path(__file__).resolve().parent
 DEMO_PHOTO = APP_DIR / "assets" / "demo.jpg"
@@ -109,9 +111,18 @@ def detect_low_memory() -> bool:
 
 # Small servers get a lighter model and smaller working sizes so the app stays inside its limits.
 LOW_MEMORY = detect_low_memory()
-DEFAULT_MODEL = os.environ.get("BG_MODEL") or ("u2net" if LOW_MEMORY else "isnet-general-use")
-MAX_WORK_SIDE = 1600 if LOW_MEMORY else 2560      # longest side (pixels) fed to the model
-OUTPUT_MAX_SIDE = 3200 if LOW_MEMORY else 5000    # longest side (pixels) after upscaling
+# silueta is u2net pruned to 43 MB: near-u2net quality, much faster to load and to run.
+# isnet-general-use (170 MB, 1024 px input) is sharper but slower, and is offered as "More detail".
+DEFAULT_MODEL = os.environ.get("BG_MODEL") or "silueta"
+DETAIL_MODEL = "isnet-general-use"
+MAX_WORK_SIDE = 1600                              # longest side (pixels) the cutout is worked at
+OUTPUT_MAX_SIDE = 3200 if LOW_MEMORY else 4096    # longest side (pixels) after upscaling
+
+# A model file kept in the repository (models/silueta.onnx) is used instead of being downloaded,
+# which removes the long wait the first time a cold server runs.
+MODEL_DIR = APP_DIR / "models"
+if MODEL_DIR.is_dir() and any(MODEL_DIR.glob("*.onnx")):
+    os.environ.setdefault("U2NET_HOME", str(MODEL_DIR))
 
 # Pillow warns above 100 million pixels and refuses above 200 million. Normal photos
 # are far below this. The limit stops a tiny crafted file from using all the memory.
@@ -252,35 +263,57 @@ def _box(values: np.ndarray, radius: int) -> np.ndarray:
                          borderType=cv2.BORDER_REPLICATE)
 
 
-def guided_filter(guide: np.ndarray, source: np.ndarray, radius: int, eps: float) -> np.ndarray:
+def guided_filter(guide: np.ndarray, source: np.ndarray, radius: int, eps: float, step: int = 1) -> np.ndarray:
     """Make `source` follow the edges of `guide` (He, Sun and Tang's guided filter).
 
-    Used to snap a soft, low-resolution mask onto the real edges of the picture."""
-    mean_g, mean_s = _box(guide, radius), _box(source, radius)
-    cov = _box(guide * source, radius) - mean_g * mean_s
-    var = _box(guide * guide, radius) - mean_g * mean_g
+    Used to snap a soft, low-resolution mask onto the real edges of the picture. With step above 1 the
+    heavy part runs on a reduced grid (the "fast guided filter"), which is several times quicker."""
+    import cv2
+
+    height, width = guide.shape
+    if step > 1:
+        small = (max(2, width // step), max(2, height // step))
+        g = cv2.resize(guide, small, interpolation=cv2.INTER_AREA)
+        p = cv2.resize(source, small, interpolation=cv2.INTER_AREA)
+        radius = max(1, radius // step)
+    else:
+        g, p = guide, source
+    mean_g, mean_p = _box(g, radius), _box(p, radius)
+    cov = _box(g * p, radius) - mean_g * mean_p
+    var = _box(g * g, radius) - mean_g * mean_g
     a = cov / (var + eps)
-    b = mean_s - a * mean_g
-    return _box(a, radius) * guide + _box(b, radius)
+    b = mean_p - a * mean_g
+    mean_a, mean_b = _box(a, radius), _box(b, radius)
+    if step > 1:
+        mean_a = cv2.resize(mean_a, (width, height), interpolation=cv2.INTER_LINEAR)
+        mean_b = cv2.resize(mean_b, (width, height), interpolation=cv2.INTER_LINEAR)
+    return mean_a * guide + mean_b
 
 
-def refine_alpha(rgb: Image.Image, alpha: Image.Image, fine: bool = False, shrink: float = 0.0) -> Image.Image:
+def refine_alpha(rgb: Image.Image, alpha: Image.Image, fine: bool = False) -> Image.Image:
     """Sharpen the edge of the mask so it follows the true outline, with no haze.
 
     Only a narrow band around the edge is changed. Everything clearly inside or outside keeps
-    its value, so nothing can leak into the rest of the picture."""
+    its value, so nothing can leak into the rest of the picture. The guide is stretched first, so a
+    dim or low-contrast photo still gives clear edges."""
     try:
         import cv2
 
-        img = np.asarray(rgb, np.float32) / 255.0
         a = np.asarray(alpha, np.float32) / 255.0
+        if min(a.shape) < 12:
+            return alpha
+        img = np.asarray(rgb, np.float32) / 255.0
         radius = max(2, int(max(rgb.size) * (0.002 if fine else 0.005)))
         eps = 2e-5 if fine else 3e-4
-        refined = np.mean([guided_filter(img[..., c], a, radius, eps) for c in range(3)], axis=0)
+        step = max(1, min(4, max(rgb.size) // 500))          # reduced grid for big pictures
+        step = max(1, step // 2) if fine else step           # the fine pass keeps more resolution
+        refined = np.zeros_like(a)
+        for c in range(3):
+            low, high = np.percentile(img[..., c][::2, ::2], (1, 99))
+            guide = np.clip((img[..., c] - low) / max(float(high - low), 0.08), 0.0, 1.0)
+            refined += guided_filter(guide, a, radius, eps, step) / 3.0
         refined = np.clip(refined, 0.0, 1.0)
         refined = refined * refined * (3.0 - 2.0 * refined)       # S-curve: haze snaps to 0 or 1
-        if shrink > 0:                                            # pull the edge in a hair to drop leftover background
-            refined = np.clip((refined - shrink) / (1.0 - shrink), 0.0, 1.0)
         solid = (a > 0.5).astype(np.uint8)
         grow = 2 * radius + 2
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
@@ -289,6 +322,59 @@ def refine_alpha(rgb: Image.Image, alpha: Image.Image, fine: bool = False, shrin
         return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
     except Exception:
         return alpha          # refining is a bonus, never a reason to fail
+
+
+def condition_alpha(alpha: Image.Image) -> Image.Image:
+    """Remove haze and smudges from a soft model mask.
+
+    Models leave faint values in the background and semi-transparent patches inside the subject.
+    Faint values are cleared, soft areas wider than a strand of hair far from the subject are cleared,
+    and the deep inside of the subject is made fully solid. Soft values right at the edge are kept for
+    the refinement. The shape tests run on a reduced grid because they only decide where haze is."""
+    try:
+        import cv2
+
+        a = np.asarray(alpha, np.float32) / 255.0
+        a[a < 0.06] = 0.0
+        height, width = a.shape
+        radius = max(2, int(max(width, height) * 0.01))
+        f = max(1, radius // 2)                                      # reduction factor for the shape tests
+        small = (max(2, width // f), max(2, height // f))
+        r = max(1, radius // f)
+        ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+        def shrink(mask: np.ndarray) -> np.ndarray:                   # a coarse copy of a yes/no mask
+            return (cv2.resize(mask.astype(np.float32), small, interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8)
+
+        def grow(mask: np.ndarray) -> np.ndarray:                     # back to full size
+            return cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST) > 0
+
+        solid = shrink(a > 0.5)
+        if solid.any():
+            near = grow(cv2.dilate(solid, ring))
+            # Haze is a soft area wider than a strand of hair. Thin faint structures are kept.
+            faint = (cv2.resize((a > 0).astype(np.float32), small, interpolation=cv2.INTER_AREA) > 0.25).astype(np.uint8)
+            wide = grow(cv2.morphologyEx(faint, cv2.MORPH_OPEN, ring))
+            a[wide & ~near] = 0.0
+            inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * 3 * r + 1,) * 2)
+            a[grow(cv2.erode(solid, inner)) & (a > 0.5)] = 1.0       # the deep inside is fully opaque
+        return Image.fromarray((np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8))
+    except Exception:
+        return alpha
+
+
+def auto_exposure(rgb: Image.Image, alpha: Image.Image) -> tuple[Image.Image, bool]:
+    """Lift a clearly dim subject towards normal brightness. Returns the picture and whether it was dim."""
+    luminance = np.asarray(rgb.convert("L"), np.float32) / 255.0
+    subject = luminance[np.asarray(alpha) > 230]
+    if subject.size < 100:
+        return rgb, False
+    median = float(np.median(subject))
+    if median >= 0.30:
+        return rgb, False
+    gamma = max(0.62, float(np.log(0.38) / np.log(max(median, 0.02))))
+    table = [int(255 * (i / 255.0) ** gamma + 0.5) for i in range(256)]
+    return rgb.point(table * 3), True
 
 
 def estimate_foreground(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
@@ -381,6 +467,8 @@ def detect_flat_background(rgb: Image.Image) -> tuple[int, int, int] | None:
 
     A flat graphic has an even border and only a handful of colours. A photo never does, so photos
     are left to the model."""
+    import cv2
+
     small = make_preview(rgb, 400)
     arr = np.asarray(small)
     edge = max(2, int(min(arr.shape[:2]) * 0.02))
@@ -394,6 +482,15 @@ def detect_flat_background(rgb: Image.Image) -> tuple[int, int, int] | None:
     counts = np.bincount(codes.ravel(), minlength=4096)
     busy_bins = int((counts >= 0.0002 * codes.size).sum())          # colours that matter
     if busy_bins > 70 or float(np.sort(counts)[-14:].sum()) / codes.size < 0.82:
+        return None
+    # A real graphic has a subject that clearly differs from its background. A dim or low-contrast
+    # photo also has few colours, but its subject is close to the background colour, so it is left to the model.
+    distance = np.sqrt(((arr.astype(np.float32) - colour.astype(np.float32)) ** 2).sum(axis=2))
+    subject = distance > 40
+    if float(subject.mean()) < 0.03 or float(np.median(distance[subject])) < 80:
+        return None
+    solid = cv2.morphologyEx(subject.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    if float(solid.sum()) < 0.6 * float(subject.sum()):       # scattered noise pixels are not a subject
         return None
     return tuple(int(v) for v in colour)
 
@@ -420,7 +517,10 @@ def key_out_flat_background(rgb: Image.Image, background: tuple[int, int, int]) 
 
 
 def clean_alpha(alpha: Image.Image, fill_holes: bool = True) -> Image.Image:
-    """Remove tiny stray specks and (optionally) fill tiny pin-holes so the cutout looks clean."""
+    """Remove tiny stray specks and (optionally) fill tiny pin-holes so the cutout looks clean.
+
+    A speck is a separate piece far smaller than the main subject, so a small subject in a big
+    picture is never deleted."""
     try:
         import cv2
 
@@ -428,21 +528,25 @@ def clean_alpha(alpha: Image.Image, fill_holes: bool = True) -> Image.Image:
         solid = (a > 127).astype(np.uint8)
         total = solid.size
         count, labels, stats, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
+        if count < 2:
+            return alpha
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        limit = max(4, min(0.0008 * total, 0.02 * float(areas.max())))
         big = np.zeros(count, bool)
-        big[1:] = stats[1:, cv2.CC_STAT_AREA] >= max(30, int(total * 0.0008))
-        specks = (solid == 1) & (~big[labels])             # small separate islands
+        big[1:] = areas >= limit
+        specks = (solid == 1) & (~big[labels])
         out = a.astype(np.float32)
         if specks.any():
             grown = cv2.dilate(specks.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             out[grown & (a < 255)] = 0
             out[specks] = 0
-        inverse = (1 - solid).astype(np.uint8)
-        count2, labels2, stats2, _ = cv2.connectedComponentsWithStats(inverse, connectivity=4)
-        small = np.zeros(count2, bool)
-        small[1:] = stats2[1:, cv2.CC_STAT_AREA] < max(20, int(total * 0.0003))
-        for edge_label in set(labels2[0, :]) | set(labels2[-1, :]) | set(labels2[:, 0]) | set(labels2[:, -1]):
-            small[edge_label] = False                      # a region touching the border is real background
         if fill_holes:
+            inverse = (1 - solid).astype(np.uint8)
+            count2, labels2, stats2, _ = cv2.connectedComponentsWithStats(inverse, connectivity=4)
+            small = np.zeros(count2, bool)
+            small[1:] = stats2[1:, cv2.CC_STAT_AREA] < max(3, int(total * 0.0003))
+            for edge_label in set(labels2[0, :]) | set(labels2[-1, :]) | set(labels2[:, 0]) | set(labels2[:, -1]):
+                small[edge_label] = False                  # a region touching the border is real background
             out[small[labels2] & (inverse == 1)] = 255     # tiny pin-holes inside the subject
         return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
     except Exception:
@@ -451,7 +555,7 @@ def clean_alpha(alpha: Image.Image, fill_holes: bool = True) -> Image.Image:
 
 def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int, enhance: bool,
                   trim_edges: bool, refine_edges: bool = False, mode: str = "photo") -> Image.Image:
-    """Refine the edge, clean the edge colours, upscale, sharpen and merge colour and transparency.
+    """Refine the edge, clean the edge colours, upscale, enhance and merge colour and transparency.
 
     mode "photo": a model made the mask, so it is snapped to the real edges and the colours are cleaned.
     mode "flat" or "own": the mask is already exact (a flat graphic or a picture with its own
@@ -463,6 +567,9 @@ def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int, enhance: b
             alpha = refine_alpha(rgb, alpha, fine=True)           # a second, finer pass for hair and fur
     if photo:
         rgb = estimate_foreground(rgb, alpha)
+    dim = False
+    if enhance and photo:
+        rgb, dim = auto_exposure(rgb, alpha)
     width, height = rgb.size
     scale = 1.0
     if upscale > 1:
@@ -473,11 +580,11 @@ def finish_cutout(rgb: Image.Image, alpha: Image.Image, upscale: int, enhance: b
         alpha = alpha.resize(new_size, Image.Resampling.BICUBIC if photo else Image.Resampling.LANCZOS)
     if enhance and photo:
         radius = 1.0 + 0.5 * max(scale - 1.0, 0.0)
-        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=radius, percent=80, threshold=2))
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=radius, percent=40 if dim else 80, threshold=2))
         rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
         rgb = ImageEnhance.Color(rgb).enhance(1.05)
     # A lambda is a tiny one-line function: drop faint specks, fill nearly solid areas.
-    alpha = alpha.point(lambda v: 0 if v < 6 else (255 if v > 249 else v))
+    alpha = alpha.point(lambda v: 0 if v < ALPHA_FLOOR else (255 if v > 249 else v))
     result = rgb.convert("RGBA")
     result.putalpha(alpha)
     return result
@@ -639,12 +746,10 @@ def _explain(codes: list[int], reasons: list[str]) -> str:
     return f"the service returned an error ({shown})"
 
 
-def _gemini_call(key: str, jpeg: bytes, prompt: str) -> str:
+def _gemini_call(key: str, models: list[str], jpeg: bytes, prompt: str) -> str:
     """Send the photo and prompt to the analysis service and return its text answer."""
     parts = [{"text": prompt},
              {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}}]
-    chosen = get_secret("GEMINI_MODEL")
-    models = ([chosen] if chosen else []) + list(available_models(key))
     codes: list[int] = []
     reasons: list[str] = []
     for model in models:
@@ -763,14 +868,19 @@ def box_mask(rgb: Image.Image, item: dict) -> Image.Image | None:
         return None
 
 
-def ask_regions(rgb: Image.Image, instruction: str) -> dict:
-    """Ask the analysis service what to keep and what to remove. Raises AIUnavailable."""
-    key = get_secret("GEMINI_API_KEY")
-    if not key:
-        raise AIUnavailable("no key configured")
+def ai_models(key: str) -> list[str]:
+    """The models to try: the owner's choice first, then what the key can use, newest first."""
+    chosen = get_secret("GEMINI_MODEL")
+    return ([chosen] if chosen else []) + list(available_models(key))
+
+
+def ask_regions(rgb: Image.Image, instruction: str, key: str, models: list[str]) -> dict:
+    """Ask the analysis service what to keep and what to remove. Raises AIUnavailable.
+
+    Safe to run in a worker thread: it makes no Streamlit calls."""
     small = make_preview(rgb, AI_SIDE)
     prompt = AI_PROMPT.format(instruction=instruction.replace('"', "'"))
-    answer = _gemini_call(key, to_jpeg_bytes(small, 85), prompt)
+    answer = _gemini_call(key, models, to_jpeg_bytes(small, 85), prompt)
     try:
         items = parse_items(answer)
     except ValueError as exc:   # json.JSONDecodeError is a ValueError
@@ -891,28 +1001,68 @@ def local_person_union(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
     return Image.fromarray((np.maximum(a, p) * 255).astype("uint8"))
 
 
-def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tuple[Image.Image, list[str]]:
-    """Run the smart cutout and report what happened, in plain words."""
+def finish_smart(rgb: Image.Image, alpha: Image.Image, regions: dict | None, error: str | None,
+                 instruction: str) -> tuple[Image.Image, list[str]]:
+    """Apply what the analysis found (or explain why not) and say what happened in plain words."""
     notes: list[str] = []
-    instruction = " ".join(instruction.split())[:INSTRUCTION_MAX]
-    if ai_available():
+    if regions is not None:
         try:
-            regions = ask_regions(rgb, instruction)
-            adjusted = apply_regions(rgb, alpha, regions)
-            notes.append(describe_regions(regions))
-            return adjusted, notes
-        except AIUnavailable as exc:
-            notes.append(f"Smart cutout could not use the online service ({exc}), so the standard method was used.")
+            return apply_regions(rgb, alpha, regions), [describe_regions(regions)]
         except Exception as exc:
             notes.append(f"Smart cutout hit a problem ({type(exc).__name__}), so the standard method was used.")
+    elif error:
+        notes.append(f"Smart cutout could not use the online service ({error}), so the standard method was used.")
     elif instruction:
         notes.append("Written instructions are not switched on for this app yet, so only the standard method was used.")
-    if LOW_MEMORY:
-        return alpha, notes       # a second model would not fit on a small server
-    try:
-        return local_person_union(rgb, alpha), notes
-    except Exception:
-        return alpha, notes
+    if not LOW_MEMORY:                     # a second model would not fit on a small server
+        try:
+            return local_person_union(rgb, alpha), notes
+        except Exception:
+            pass
+    return alpha, notes
+
+
+def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tuple[Image.Image, list[str]]:
+    """Ask, wait, and apply (the one-step version of what run_pipeline does in parallel)."""
+    instruction = " ".join(instruction.split())[:INSTRUCTION_MAX]
+    key = get_secret("GEMINI_API_KEY")
+    regions = error = None
+    if key:
+        try:
+            regions = ask_regions(rgb, instruction, key, ai_models(key))
+        except AIUnavailable as exc:
+            error = str(exc)
+        except Exception as exc:
+            error = type(exc).__name__
+    return finish_smart(rgb, alpha, regions, error, instruction)
+
+
+def model_mask(rgb: Image.Image, model_name: str) -> Image.Image:
+    """The model's soft mask (0 = background, 255 = subject), the same size as the picture."""
+    from rembg import remove
+
+    mask = remove(rgb, session=get_session(model_name), only_mask=True, post_process_mask=False).convert("L")
+    return mask if mask.size == rgb.size else mask.resize(rgb.size, Image.Resampling.BICUBIC)
+
+
+def photo_cutout(rgb: Image.Image, soft: Image.Image, upscale: int, enhance: bool, trim_edges: bool,
+                 refine_edges: bool, smart: bool, instruction: str, regions: dict | None = None,
+                 error: str | None = None) -> tuple[Image.Image, list[str]]:
+    """Turn the model's soft mask into the finished cutout of a photo. Returns (RGBA picture, notes)."""
+    notes: list[str] = []
+    alpha = condition_alpha(soft)
+    if smart:   # the description only applies when smart cutout is switched on
+        alpha, extra = finish_smart(rgb, alpha, regions, error, instruction)
+        notes.extend(extra)
+    if refine_edges:                    # the fine-detail pass: also clear gaps between leaves and hair
+        alpha = carve_gaps(rgb, alpha)
+    alpha = clean_alpha(alpha, fill_holes=not refine_edges)   # carved gaps must stay open
+    cover = float((np.asarray(alpha) > 127).mean())
+    if cover < 0.005:
+        notes.append("No clear subject was found. Try Smart cutout, More detail, or a different photo.")
+    elif cover > 0.995:
+        notes.append("The whole picture was kept, because there was no background to remove.")
+    return finish_cutout(rgb, alpha, upscale, enhance, trim_edges, refine_edges, "photo"), notes
 
 
 def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim_edges: bool,
@@ -924,36 +1074,43 @@ def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim
       flat  - a logo, icon or screenshot on a plain background: the background is removed
               everywhere, including holes inside shapes.
       photo - everything else: the model finds the subject, then the edge is snapped to the picture."""
-    from rembg import remove
-
     image = open_image(data)
     notes: list[str] = []
     original = cap_long_side(normalize(image), MAX_WORK_SIDE)   # the picture as the viewer saw it
     own = existing_alpha(image)
     if own is not None:
         own = cap_long_side(own, MAX_WORK_SIDE)
-        rgb, alpha, mode = own.convert("RGB"), own.getchannel("A"), "own"
+        mode = "own"
+        final = finish_cutout(own.convert("RGB"), own.getchannel("A"), upscale, enhance, trim_edges, refine_edges, mode)
         notes.append("This picture already had a transparent background, so it was kept and cleaned.")
     else:
-        rgb = original
-        flat = detect_flat_background(rgb)
-        keyed = key_out_flat_background(rgb, flat) if flat is not None else None
+        flat = detect_flat_background(original)
+        keyed = key_out_flat_background(original, flat) if flat is not None else None
         if keyed is not None and int(np.asarray(keyed[0]).max()) > 8:   # a blank page has nothing to keep
-            alpha, rgb = keyed
             mode = "flat"
+            final = finish_cutout(keyed[1], keyed[0], upscale, enhance, trim_edges, refine_edges, mode)
             notes.append("A plain background was found and removed everywhere, including inside shapes.")
         else:
             mode = "photo"
-            cut = remove(rgb, session=get_session(model_name), post_process_mask=False)
-            alpha = cut.getchannel("A")
-            if smart:   # the description only applies when smart cutout is switched on
-                alpha, extra = smart_adjust(rgb, alpha, instruction)
-                notes.extend(extra)
-            if refine_edges:                    # the fine-detail pass: also clear gaps between leaves and hair
-                alpha = carve_gaps(rgb, alpha)
-            alpha = clean_alpha(alpha, fill_holes=not refine_edges)   # carved gaps must stay open
-
-    final = finish_cutout(rgb, alpha, upscale, enhance, trim_edges, refine_edges, mode)
+            instruction = " ".join(instruction.split())[:INSTRUCTION_MAX]
+            key = get_secret("GEMINI_API_KEY") if smart else None
+            models = ai_models(key) if key else []
+            pool = ThreadPoolExecutor(max_workers=1)
+            # The online analysis and the local model run at the same time, so neither waits for the other.
+            future = pool.submit(ask_regions, original, instruction, key, models) if key else None
+            soft = model_mask(original, model_name)
+            regions = error = None
+            if future is not None:
+                try:
+                    regions = future.result(timeout=90)
+                except AIUnavailable as exc:
+                    error = str(exc)
+                except Exception as exc:
+                    error = type(exc).__name__
+            pool.shutdown(wait=False)
+            final, extra = photo_cutout(original, soft, upscale, enhance, trim_edges, refine_edges,
+                                        smart, instruction, regions, error)
+            notes.extend(extra)
     return {
         "png": to_png_bytes(final),
         "result_uri": image_uri(make_preview(final, 1000)),
@@ -1387,6 +1544,7 @@ UI_HTML = r"""<!doctype html>
   .sw { width:16px; height:16px; border-radius:4px; border:1px solid var(--border); display:inline-block; }
   .picker { position:relative; }
   .picker input[type=color] { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; border:0; padding:0; }
+  .grid4.tg { grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); }
   @media (max-width:560px) { .grid4.tg { grid-template-columns:repeat(2, 1fr); } }
 </style>
 </head>
@@ -1577,14 +1735,15 @@ UI_HTML = r"""<!doctype html>
   }
 
   // ============================ options: choices + run ============================
-  const opt = { upscale:2, sharpen:true, trim:true, refine:false, smart:true, describe:"", run:0, pending:0 };
+  const opt = { upscale:2, sharpen:true, trim:true, refine:false, smart:true, detail:false, describe:"", run:0, pending:0 };
   let describeTimer = null;
-  function emitOpts() { setValue({ upscale:opt.upscale, sharpen:opt.sharpen, trim:opt.trim, refine:opt.refine, smart:opt.smart, describe:opt.describe, run:opt.run }); }
+  function emitOpts() { setValue({ upscale:opt.upscale, sharpen:opt.sharpen, trim:opt.trim, refine:opt.refine, smart:opt.smart, detail:opt.detail, describe:opt.describe, run:opt.run }); }
 
   function renderOpts() {
     if (opt.pending && (args.done || 0) >= opt.pending) opt.pending = 0;
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
                      ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"]];
+    if (args.detail_ok) toggles.push(["detail", "More detail (slower)"]);
     let html = '<div class="opts"><span class="lbl">Upscale</span><div class="slider"><div class="ticks">';
     [1, 2, 3, 4].forEach(n => {
       html += '<button class="tick' + (opt.upscale === n ? ' on' : '') + '" data-up="' + n + '" style="left:calc(8px + (100% - 16px) * ' + ((n - 1) / 3) + ')">' + n + 'x</button>';
@@ -1775,7 +1934,7 @@ def run_removal(opts: dict) -> None:
         upscale = min(4, max(1, int(opts.get("upscale", 2))))
         with st.spinner("Removing the background. The first run downloads the model, so it can take a minute."):
             state["result"] = run_pipeline(
-                state["photo"], DEFAULT_MODEL, upscale, bool(opts.get("sharpen", True)),
+                state["photo"], DETAIL_MODEL if (opts.get("detail") and not LOW_MEMORY) else DEFAULT_MODEL, upscale, bool(opts.get("sharpen", True)),
                 bool(opts.get("trim", True)), bool(opts.get("refine", False)),
                 bool(opts.get("smart", True)), str(opts.get("describe", "")),
             )
@@ -1860,7 +2019,6 @@ def render_app() -> None:
     state = st.session_state
     state.setdefault("last_run", 0)
     state.setdefault("done", 0)
-    model_store()   # starts loading the default model in the background right away
 
     st.markdown(f"<style>{build_css()}</style>", unsafe_allow_html=True)
     st.markdown(header_html() + dock_html(), unsafe_allow_html=True)
@@ -1873,7 +2031,7 @@ def render_app() -> None:
               error=state.get("photo_error"), key="intake", default=None)
     handle_new_photo(shot)
 
-    opts = ui(kind="options", has_photo=bool(state.get("photo")), ai=ai_available(),
+    opts = ui(kind="options", has_photo=bool(state.get("photo")), ai=ai_available(), detail_ok=not LOW_MEMORY,
               done=state.get("done", 0), key="options", default=None)
 
     demo = demo_images()
@@ -1888,6 +2046,7 @@ def render_app() -> None:
         render_results(ui)
 
     st.markdown(footer_html(), unsafe_allow_html=True)
+    model_store()   # last, so the page appears first; the default model then loads in the background
 
 
 def main() -> None:

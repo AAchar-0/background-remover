@@ -70,10 +70,23 @@ These are optional environment variables. On Streamlit Community Cloud, add them
 | --- | --- |
 | `GEMINI_API_KEY` | Switches on Smart cutout and written instructions |
 | `GEMINI_MODEL` | Forces one Gemini model instead of choosing the newest available |
-| `BG_MODEL` | The background model: `u2netp` (smallest), `u2net` (light), `isnet-general-use` (more detail) |
+| `BG_MODEL` | The background model: `silueta` (default, 43 MB), `u2netp` (smallest), `isnet-general-use` (more detail) |
 | `LOW_MEMORY` | `1` forces the small-server mode, `0` turns it off |
 
-Small servers are detected automatically. They use the lighter `u2net` model and smaller working sizes, and photos are processed at up to 1600 px instead of 2560 px.
+Small servers are detected automatically. Photos are worked at up to 1600 px, results are capped at 3200 px (4096 px elsewhere), and the optional second models are not loaded. Memory use stays near 300 MB however large the photo is.
+
+### Faster first start
+
+The model is normally downloaded the first time it is needed. To avoid that wait on a fresh server, keep the file in the repository:
+
+```bash
+python tools/get_model.py
+git add models/silueta.onnx
+git commit -m "Add the model"
+git push
+```
+
+The app uses any `.onnx` file in the `models` folder automatically. The "More detail (slower)" button (local machines only) uses `isnet-general-use`, which is downloaded on first use.
 
 ## Usage
 
@@ -105,6 +118,8 @@ app.py                              The whole application
 requirements.txt                    Python dependencies
 assets/demo.jpg                     Example photo shown on the home page
 assets/demo_cutout.png              Its cutout, used by the animation
+models/                             Optional model files kept in the repository
+tools/get_model.py                  Downloads the model into models/
 .streamlit/config.toml              Interface settings
 .streamlit/secrets.toml.example     Template for the optional API key
 CITATION.cff                        Citation metadata
