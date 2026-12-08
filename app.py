@@ -1351,7 +1351,7 @@ iframe { border: 0; color-scheme: normal; }
 .app-head h1 .tag { background: var(--tag-bg); color: var(--tag-ink); padding: .06em .4em; border-radius: 6px; margin-right: .28em; }
 .progress { display: none; }
 .intro-wrap { display: flex; justify-content: center; width: 100%; }
-.intro-center { margin: 0 0 1rem !important; text-align: center !important; color: var(--muted) !important; max-width: 46ch; }
+.intro-center { margin: 0 0 2.2rem !important; text-align: center !important; color: var(--muted) !important; max-width: 46ch; }
 
 .stApp .stButton > button, .stApp .stDownloadButton > button {
   background: var(--surface) !important; color: var(--text) !important; border: 1px solid var(--border) !important;
@@ -1378,7 +1378,7 @@ iframe { border: 0; color-scheme: normal; }
 .section-title { font-size: 1.05rem; margin: 1.1rem 0 .4rem; font-weight: 600; }
 .note { font-size: 14px; color: var(--muted); margin: .25rem 0; }
 
-.hero { display: flex; justify-content: center; align-items: center; margin: -14px 0 10px; padding: 0; }
+.hero { display: flex; justify-content: center; align-items: center; margin: -26px 0 38px; padding: 0; }
 .tile { margin: 0; width: min(44%, 250px); flex: none; transform: rotate(var(--tilt)); position: relative;
         border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface);
         box-shadow: 0 6px 18px rgba(0, 0, 0, .18); }
@@ -1630,21 +1630,23 @@ UI_HTML = r"""<!doctype html>
   input[type=range] { width:100%; margin:0; height:28px; accent-color:var(--accent); cursor:pointer; background:transparent; }
   .grid4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; }
   .grid4 .btn { width:100%; min-height:44px; }
-  .grid4.tg .btn { font-size:13px; }
+  .grid4.tg .btn, .tg2 .btn { height:46px; min-height:46px; padding:3px 5px; line-height:1.15; font-size:13px; overflow:hidden;
+                              overflow-wrap:normal; word-break:normal; }
+  .tg2 { display:flex; gap:10px; margin-top:10px; }
+  .tg2 .btn { flex:1 1 0; }
   textarea { width:100%; box-sizing:border-box; min-height:64px; padding:10px 12px; resize:vertical; background:var(--surface);
              color:var(--text); border:1px solid var(--border); border-radius:6px; }
   textarea::placeholder { color:var(--muted); }
   textarea:disabled { opacity:.5; }
   .note { font-size:13px; color:var(--muted); margin:6px 0 0; }
-  .runrow { display:flex; gap:8px; margin-top:14px; }
+  .runrow { display:flex; gap:12px; margin-top:16px; }
   .run { flex:1 1 0; min-height:46px; font-weight:600; }
   .row { display:flex; flex-wrap:wrap; gap:8px; }
   .row .btn { flex:1 1 0; min-width:120px; }
   .sw { width:16px; height:16px; border-radius:4px; border:1px solid var(--border); display:inline-block; }
   .picker { position:relative; }
   .picker input[type=color] { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; border:0; padding:0; }
-  .grid4.tg { grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); }
-  @media (max-width:560px) { .grid4.tg { grid-template-columns:repeat(2, 1fr); } }
+  .grid4.tg { grid-template-columns:repeat(4, 1fr); gap:10px; }
 </style>
 </head>
 <body>
@@ -1841,16 +1843,18 @@ UI_HTML = r"""<!doctype html>
   function renderOpts() {
     if (opt.pending && (args.done || 0) >= opt.pending) opt.pending = 0;
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
-                     ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"], ["bw", "Black and white"]];
-    if (args.detail_ok) toggles.push(["detail", "More detail (slower)"]);
+                     ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"]];
+    const second = [["bw", "Black and white"]];
+    if (args.detail_ok) second.push(["detail", "More detail (slower)"]);
+    const toggleButton = ([key, label]) => '<button class="btn' + (opt[key] ? ' on' : '') +
+      '" data-tg="' + key + '" aria-pressed="' + opt[key] + '">' + label + '</button>';
     let html = '<div class="opts"><span class="lbl">Upscale</span><div class="slider"><div class="ticks">';
     [1, 2, 3, 4].forEach(n => {
       html += '<button class="tick' + (opt.upscale === n ? ' on' : '') + '" data-up="' + n + '" style="left:calc(8px + (100% - 16px) * ' + ((n - 1) / 3) + ')">' + n + 'x</button>';
     });
     html += '</div><input type="range" id="up" min="1" max="4" step="1" value="' + opt.upscale + '" aria-label="Upscale"></div>' +
             '<span class="lbl">Finishing</span><div class="grid4 tg" role="group" aria-label="Finishing">';
-    toggles.forEach(([key, label]) => { html += '<button class="btn' + (opt[key] ? ' on' : '') + '" data-tg="' + key + '" aria-pressed="' + opt[key] + '">' + label + '</button>'; });
-    html += '</div>';
+    html += toggles.map(toggleButton).join('') + '</div><div class="tg2">' + second.map(toggleButton).join('') + '</div>';
     if (args.ai) {
       html += '<span class="lbl">Describe what to remove or keep (optional)</span>' +
         '<textarea id="desc" maxlength="300" ' + (opt.smart ? '' : 'disabled ') +
@@ -1878,8 +1882,21 @@ UI_HTML = r"""<!doctype html>
       opt.mode = btn.getAttribute("data-run");
       opt.run += 1; opt.pending = opt.run; emitOpts(); renderOpts();
     }));
+    fitToggles();
     resize();
   }
+
+  // Every toggle button has the same size; only the text inside is shrunk until it fits.
+  function fitToggles() {
+    root.querySelectorAll(".grid4.tg .btn, .tg2 .btn").forEach(b => {
+      let size = 13;
+      b.style.fontSize = size + "px";
+      while (size > 8 && (b.scrollHeight > b.clientHeight + 1 || b.scrollWidth > b.clientWidth + 1)) {
+        size -= 0.5; b.style.fontSize = size + "px";
+      }
+    });
+  }
+  window.addEventListener("resize", () => { if (kind === "options") fitToggles(); });
 
   // ============================ bgpick: background chooser ============================
   const pick = { kind:null, color:"#ffffff", picking:false };
@@ -2047,6 +2064,9 @@ def run_removal(opts: dict) -> None:
                     bool(opts.get("smart", True)), str(opts.get("describe", "")), grayscale,
                 )
         print(f"[a2a] whole run: {time.perf_counter() - t_run:.1f} s", flush=True)
+        counter, prefix = ("up_n", "ade-upscale") if remaster else ("cut_n", "ade-cut")
+        state[counter] = state.get(counter, 0) + 1
+        state["result_name"] = f"{prefix}-{state[counter]}"      # ade-cut-1, ade-cut-2 ... or ade-upscale-1 ...
         state["run_error"] = None
         state["show_bg"] = False
     except ImageReadError as exc:
@@ -2074,9 +2094,8 @@ def render_results(ui) -> None:
                     + frame_html(result_uri, result["size"], "", "Enhanced") + "</div>", unsafe_allow_html=True)
         width, height = result["size"]
         st.caption(f"Output size: {width} x {height} px.")
-        stem = safe_stem(state.get("photo_name", "photo"))
         st.download_button("Download enhanced PNG", data=result["png"],
-                           file_name=f"{stem}-enhanced.png", mime="image/png", key="download_remaster")
+                           file_name=f"{state.get('result_name', 'ade-upscale-1')}.png", mime="image/png", key="download_remaster")
         return
     st.markdown('<div class="note">Preview background</div>', unsafe_allow_html=True)
     choice = ui(kind="bgpick", mode="preview", key="bgpick_preview", default=None) or {}
@@ -2103,7 +2122,7 @@ def render_results(ui) -> None:
     for note in result.get("notes", []):
         st.caption(note)
 
-    stem = safe_stem(state.get("photo_name", "photo"))
+    stem = state.get("result_name", "ade-cut-1")
     with st.container(key="actions"):
         left, right = st.columns(2)
         with left:
@@ -2112,7 +2131,7 @@ def render_results(ui) -> None:
                 state["show_bg"] = not state.get("show_bg")
                 st.rerun()
         with right:
-            st.download_button("Download PNG", data=result["png"], file_name=f"{stem}-no-background.png",
+            st.download_button("Download PNG", data=result["png"], file_name=f"{stem}.png",
                                mime="image/png", key="download_png")
 
     if not state.get("show_bg"):
