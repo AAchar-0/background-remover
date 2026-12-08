@@ -76,6 +76,8 @@ These are optional environment variables. On Streamlit Community Cloud, add them
 | `BG_MODEL` | The background model: `silueta` (default, 43 MB), `u2netp` (smallest), `isnet-general-use` (more detail) |
 | `LOW_MEMORY` | `1` forces the small-server mode, `0` turns it off |
 
+The default model (silueta) is run directly with onnxruntime, so the app does not wait for rembg and its heavy imports to load. The online Smart cutout analysis is limited to 25 seconds, after which the standard cutout is used. Timings for each step are printed in the server log (`[a2a] ...` lines).
+
 Small servers are detected automatically. Photos are worked at up to 1600 px, results are capped at 3200 px (4096 px elsewhere), and the optional second models are not loaded. Memory use stays near 300 MB however large the photo is.
 
 ### Faster first start

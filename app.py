@@ -30,7 +30,9 @@ import os
 import re
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -90,6 +92,7 @@ APP_DIR = Path(__file__).resolve().parent
 DEMO_PHOTO = APP_DIR / "assets" / "demo.jpg"
 DEMO_CUTOUT = APP_DIR / "assets" / "demo_cutout.png"
 DEMO_FLOWER = APP_DIR / "assets" / "flower_split.webp"   # made once by tools/make_flower.py
+AI_TIME_LIMIT = 25   # seconds to wait for the online analysis before using the standard cutout
 REMASTER_LABEL = "Remaster"   # one word for the enhance-and-upscale-only action; change it here
 
 
@@ -635,15 +638,58 @@ def model_store() -> dict:
     return store
 
 
+class DirectSession:
+    """Runs the bundled silueta model with onnxruntime alone.
+
+    Importing rembg pulls in numba, scipy and scikit-image, which takes many seconds on a small
+    server. This does the same work as rembg's silueta session (same resize, same normalising)
+    without those imports."""
+
+    SIZE = (320, 320)
+    MEAN = (0.485, 0.456, 0.406)
+    STD = (0.229, 0.224, 0.225)
+
+    def __init__(self, path: Path) -> None:
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+        self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+
+    def mask(self, rgb: Image.Image) -> Image.Image:
+        small = np.asarray(rgb.convert("RGB").resize(self.SIZE, Image.Resampling.LANCZOS), dtype=np.float32)
+        small = small / max(float(small.max()), 1e-6)
+        small = (small - np.array(self.MEAN, dtype=np.float32)) / np.array(self.STD, dtype=np.float32)
+        batch = np.expand_dims(small.transpose(2, 0, 1), 0).astype(np.float32)
+        pred = self.session.run(None, {self.input_name: batch})[0][:, 0, :, :]
+        low, high = float(pred.min()), float(pred.max())
+        pred = np.squeeze((pred - low) / max(high - low, 1e-6))
+        mask = Image.fromarray((pred * 255).astype("uint8"), mode="L")
+        return mask.resize(rgb.size, Image.Resampling.LANCZOS)
+
+
+def bundled_model(name: str) -> Path | None:
+    """The model file kept in the repository, if there is one."""
+    if MODEL_DIR.is_dir():
+        for found in MODEL_DIR.rglob(f"{name}.onnx"):
+            return found
+    return None
+
+
 def load_session(store: dict, model_name: str):
     with store["lock"]:                                  # one loader at a time
         sessions = store["sessions"]
         if model_name not in sessions:
-            from rembg import new_session                # imported here so the page opens fast
-
             if len(sessions) >= (1 if LOW_MEMORY else 2):   # keep memory use low
                 sessions.pop(next(iter(sessions)))
-            sessions[model_name] = new_session(model_name)
+            path = bundled_model(model_name) if model_name == "silueta" else None
+            if path is not None:
+                sessions[model_name] = DirectSession(path)    # fast path: no rembg import
+            else:
+                from rembg import new_session            # imported here so the page opens fast
+
+                sessions[model_name] = new_session(model_name)
         return sessions[model_name]
 
 
@@ -706,7 +752,7 @@ def available_models(key: str) -> tuple[str, ...]:
     ranked: list[tuple[float, int, str]] = []
     try:
         request = urllib.request.Request(f"{GEMINI_BASE}/models?pageSize=200", headers={"x-goog-api-key": key})
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=8) as response:
             payload = json.loads(response.read().decode("utf-8"))
         for entry in payload.get("models", []):
             if "generateContent" not in entry.get("supportedGenerationMethods", []):
@@ -771,7 +817,7 @@ def _gemini_call(key: str, models: list[str], jpeg: bytes, prompt: str) -> str:
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},
             )
             try:
-                with urllib.request.urlopen(request, timeout=60) as response:
+                with urllib.request.urlopen(request, timeout=20) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 codes.append(exc.code)
@@ -1021,9 +1067,12 @@ def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tupl
 
 def model_mask(rgb: Image.Image, model_name: str) -> Image.Image:
     """The model's soft mask (0 = background, 255 = subject), the same size as the picture."""
+    session = get_session(model_name)
+    if isinstance(session, DirectSession):
+        return session.mask(rgb)
     from rembg import remove
 
-    mask = remove(rgb, session=get_session(model_name), only_mask=True, post_process_mask=False).convert("L")
+    mask = remove(rgb, session=session, only_mask=True, post_process_mask=False).convert("L")
     return mask if mask.size == rgb.size else mask.resize(rgb.size, Image.Resampling.BICUBIC)
 
 
@@ -1080,15 +1129,21 @@ def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim
             pool = ThreadPoolExecutor(max_workers=1)
             # The online analysis and the local model run at the same time, so neither waits for the other.
             future = pool.submit(ask_regions, original, instruction, key, models) if key else None
+            t_model = time.perf_counter()
             soft = model_mask(original, model_name)
+            print(f"[a2a] background model: {time.perf_counter() - t_model:.1f} s", flush=True)
             regions = error = None
             if future is not None:
+                t_ai = time.perf_counter()
                 try:
-                    regions = future.result(timeout=90)
+                    regions = future.result(timeout=AI_TIME_LIMIT)
                 except AIUnavailable as exc:
                     error = str(exc)
+                except FutureTimeout:
+                    error = "it took too long, so the standard method was used"
                 except Exception as exc:
                     error = type(exc).__name__
+                print(f"[a2a] online analysis: {time.perf_counter() - t_ai:.1f} s ({'ok' if regions else error})", flush=True)
             pool.shutdown(wait=False)
             final, extra = photo_cutout(original, soft, upscale, enhance, trim_edges, refine_edges,
                                         smart, instruction, regions, error)
@@ -1281,17 +1336,22 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
 [data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
 [data-testid="stStatusWidget"], [data-testid="stAppDeployButton"], .stDeployButton,
 #MainMenu, header, footer { display: none !important; }
-.block-container { max-width: 920px; padding: 1.25rem 1rem 9.5rem !important; }
+.block-container { max-width: 920px; padding: 68px 1rem 9.5rem !important; }
+[data-testid="stVerticalBlock"] { gap: .6rem !important; }
 .stApp, .stApp p, .stApp label, .stApp span, .stApp li, .stApp h1, .stApp h2, .stApp h3 { color: var(--text); }
 [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] * { color: var(--muted) !important; }
 *:focus-visible { outline: 2px solid var(--accent) !important; outline-offset: 2px; }
 iframe { border: 0; color-scheme: normal; }
 
-.app-head h1 { font-size: 1.9rem; line-height: 1.15; margin: .2rem 0 .35rem; padding: 0; font-weight: 700;
+.app-head { position: fixed; top: 0; left: 0; right: 0; z-index: 999; background: var(--bg);
+            border-bottom: 1px solid var(--border);
+            padding: 8px max(16px, calc((100vw - 920px) / 2 + 16px)) 8px; }
+.app-head h1 { font-size: 1.6rem; line-height: 1.15; margin: 0; padding: 0; font-weight: 700;
                color: var(--text); display: flex; align-items: center; }
 .app-head h1 .tag { background: var(--tag-bg); color: var(--tag-ink); padding: .06em .4em; border-radius: 6px; margin-right: .28em; }
 .progress { display: none; }
-.intro-center { margin: 0 auto 1.3rem; text-align: center; color: var(--muted) !important; max-width: 46ch; }
+.intro-wrap { display: flex; justify-content: center; width: 100%; }
+.intro-center { margin: 0 0 1rem !important; text-align: center !important; color: var(--muted) !important; max-width: 46ch; }
 
 .stApp .stButton > button, .stApp .stDownloadButton > button {
   background: var(--surface) !important; color: var(--text) !important; border: 1px solid var(--border) !important;
@@ -1318,7 +1378,7 @@ iframe { border: 0; color-scheme: normal; }
 .section-title { font-size: 1.05rem; margin: 1.1rem 0 .4rem; font-weight: 600; }
 .note { font-size: 14px; color: var(--muted); margin: .25rem 0; }
 
-.hero { display: flex; justify-content: center; align-items: center; margin: 4px 0 22px; padding: 16px 0 6px; }
+.hero { display: flex; justify-content: center; align-items: center; margin: -14px 0 10px; padding: 0; }
 .tile { margin: 0; width: min(44%, 250px); flex: none; transform: rotate(var(--tilt)); position: relative;
         border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface);
         box-shadow: 0 6px 18px rgba(0, 0, 0, .18); }
@@ -1504,7 +1564,7 @@ def demo_hero_html(photo_uri: str, cutout_uri: str, size: tuple[int, int], flowe
     if flower_uri:
         flower = ('<figure class="tile tile-flower">'
                   f'<img src="{flower_uri}" alt="A flower, enhanced on the left side and not enhanced on the right"></figure>')
-    return f'<div class="hero">{photo}{flower}</div><p class="intro-center">{INTRO}</p>'
+    return f'<div class="hero">{photo}{flower}</div><div class="intro-wrap"><p class="intro-center">{INTRO}</p></div>'
 
 
 # ---------------------------------------------------------------------------
@@ -1972,6 +2032,7 @@ def run_removal(opts: dict) -> None:
         return
     state["last_run"] = run
     remaster = opts.get("mode") == "remaster"
+    t_run = time.perf_counter()
     try:
         upscale = min(4, max(1, int(opts.get("upscale", 2))))
         grayscale = bool(opts.get("bw", False))
@@ -1979,12 +2040,13 @@ def run_removal(opts: dict) -> None:
             with st.spinner("Working on your photo."):
                 state["result"] = run_remaster(state["photo"], upscale, grayscale)
         else:
-            with st.spinner("Removing the background. The first run downloads the model, so it can take a minute."):
+            with st.spinner("Removing the background."):
                 state["result"] = run_pipeline(
                     state["photo"], DETAIL_MODEL if (opts.get("detail") and not LOW_MEMORY) else DEFAULT_MODEL, upscale,
                     bool(opts.get("sharpen", True)), bool(opts.get("trim", True)), bool(opts.get("refine", False)),
                     bool(opts.get("smart", True)), str(opts.get("describe", "")), grayscale,
                 )
+        print(f"[a2a] whole run: {time.perf_counter() - t_run:.1f} s", flush=True)
         state["run_error"] = None
         state["show_bg"] = False
     except ImageReadError as exc:
@@ -2097,7 +2159,7 @@ def render_app() -> None:
         hero_slot.markdown(demo_hero_html(demo["photo"], demo["cutout"], demo["size"], demo.get("flower")),
                            unsafe_allow_html=True)
     else:
-        hero_slot.markdown(f'<p class="intro-center">{INTRO}</p>', unsafe_allow_html=True)
+        hero_slot.markdown(f'<div class="intro-wrap"><p class="intro-center">{INTRO}</p></div>', unsafe_allow_html=True)
 
     if isinstance(opts, dict):
         run_removal(opts)
