@@ -6,3 +6,8 @@ venv/
 .vscode/
 .DS_Store
 .streamlit/secrets.toml
+
+# Only the small bundled model is kept in the repository. Any other model that
+# rembg downloads into models/ stays on your computer.
+models/models/*
+!models/models/silueta/

@@ -2,7 +2,7 @@
 
 A web app that removes the background from any photo and returns a clean, enhanced, true transparent PNG. It keeps what should stay in the picture, and it can follow a plain-language description such as "remove the plant on the left and keep my shoes".
 
-**Live app:** https://anade-background-remover.streamlit.app
+**[Open the live app](https://anade-background-remover.streamlit.app)**
 
 ## Features
 
@@ -15,6 +15,8 @@ A web app that removes the background from any photo and returns a clean, enhanc
 - **Easy inputs.** Upload, drag and drop, paste with Ctrl+V, or take a picture with the selfie or back camera.
 - **Preview.** Compare the original with the result on a checkerboard, a dark background, a colour or your own picture.
 - **Change the background.** Place the cutout on a colour or a picture you browse for, and download the result.
+- **Black and white.** One button turns the result black and white. Transparency is kept.
+- **Remaster.** A separate button enhances and upscales a photo without touching its background, and has its own download button.
 - **Light and dark themes.** The device theme is used by default and can be switched with the button at the bottom of the page.
 
 ## Getting started
@@ -22,6 +24,7 @@ A web app that removes the background from any photo and returns a clean, enhanc
 ### Requirements
 
 - Python 3.10, 3.11 or 3.12
+- The packages in `requirements.txt`, including `opencv-python-headless` (the app stops with an error if it is missing)
 - About 2 GB of free disk space (packages and models)
 - 4 GB of RAM or more recommended
 
@@ -81,19 +84,19 @@ The model is normally downloaded the first time it is needed. To avoid that wait
 
 ```bash
 python tools/get_model.py
-git add models/silueta.onnx
+git add models
 git commit -m "Add the model"
 git push
 ```
 
-The app uses any `.onnx` file in the `models` folder automatically. The "More detail (slower)" button (local machines only) uses `isnet-general-use`, which is downloaded on first use.
+The app uses any `.onnx` file found under the `models` folder automatically, including the sub-folder that rembg creates. Only the small silueta model is kept in the repository. The `.gitignore` file keeps any other downloaded model out of Git, because GitHub rejects files over 100 MB. The "More detail (slower)" button (local machines only) uses `isnet-general-use`, which is downloaded on first use.
 
 ## Usage
 
 1. Add a photo with **Upload photo**, **Paste here** or **Camera**, or drop one onto the box.
 2. Drag the upscale slider (1x to 4x) and choose the finishing options.
 3. Optionally describe what to remove or keep.
-4. Press **Remove background**.
+4. Press **Remove background**, or press **Remaster** to only enhance and upscale the photo.
 5. Check the result against the checkerboard, dark, colour or picture preview.
 6. Press **Download PNG**, or **Change background** to place the cutout on a new background first.
 
@@ -118,8 +121,11 @@ app.py                              The whole application
 requirements.txt                    Python dependencies
 assets/demo.jpg                     Example photo shown on the home page
 assets/demo_cutout.png              Its cutout, used by the animation
+assets/flower.jpg                   Source of the still flower picture
+assets/flower_split.webp            The flower picture, enhanced on one side only
 models/                             Optional model files kept in the repository
 tools/get_model.py                  Downloads the model into models/
+tools/make_flower.py                Rebuilds assets/flower_split.webp
 .streamlit/config.toml              Interface settings
 .streamlit/secrets.toml.example     Template for the optional API key
 CITATION.cff                        Citation metadata
@@ -130,7 +136,7 @@ LICENSE                             MIT License
 
 Released under the [MIT License](LICENSE). You may use, modify and distribute this software anywhere, provided you give credit to the original author by keeping the copyright notice and license text with the code. Please cite the project using [CITATION.cff](CITATION.cff) (GitHub shows a "Cite this repository" button).
 
-The example photo in the `assets` folder is not part of the licensed software and may not be reused.
+The example photos in the `assets` folder are not part of the licensed software and may not be reused.
 
 ### Third-party software
 
@@ -140,6 +146,6 @@ This project builds on Streamlit, rembg, Pillow, NumPy, OpenCV, pillow-heif and 
 
 Anade A’Acharo
 
-- Portfolio: https://aachar-0.github.io/
-- LinkedIn: https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/
-- Source code: https://github.com/AAchar-0/background-remover
+- [Portfolio](https://aachar-0.github.io/)
+- [LinkedIn](https://www.linkedin.com/in/anade-archyphilus-acharo-9b83a5324/)
+- [Source code](https://github.com/AAchar-0/background-remover)

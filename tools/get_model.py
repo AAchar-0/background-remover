@@ -15,4 +15,4 @@ os.environ["U2NET_HOME"] = str(target)          # tell rembg to keep its models 
 from rembg import new_session                    # imported after the variable is set
 
 new_session("silueta")                           # downloads silueta.onnx (about 43 MB) the first time
-print("Saved:", ", ".join(sorted(p.name for p in target.glob("*.onnx"))))
+print("Saved:", ", ".join(sorted(p.name for p in target.rglob("*.onnx"))))

@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import re
 import tempfile
@@ -88,6 +89,8 @@ ALPHA_FLOOR = 32           # opacity below this (out of 255) is treated as empty
 APP_DIR = Path(__file__).resolve().parent
 DEMO_PHOTO = APP_DIR / "assets" / "demo.jpg"
 DEMO_CUTOUT = APP_DIR / "assets" / "demo_cutout.png"
+DEMO_FLOWER = APP_DIR / "assets" / "flower_split.webp"   # made once by tools/make_flower.py
+REMASTER_LABEL = "Remaster"   # one word for the enhance-and-upscale-only action; change it here
 
 
 def detect_low_memory() -> bool:
@@ -118,10 +121,10 @@ DETAIL_MODEL = "isnet-general-use"
 MAX_WORK_SIDE = 1600                              # longest side (pixels) the cutout is worked at
 OUTPUT_MAX_SIDE = 3200 if LOW_MEMORY else 4096    # longest side (pixels) after upscaling
 
-# A model file kept in the repository (models/silueta.onnx) is used instead of being downloaded,
+# A model file kept in the repository (anywhere under models/) is used instead of being downloaded,
 # which removes the long wait the first time a cold server runs.
 MODEL_DIR = APP_DIR / "models"
-if MODEL_DIR.is_dir() and any(MODEL_DIR.glob("*.onnx")):
+if MODEL_DIR.is_dir() and any(MODEL_DIR.rglob("*.onnx")):   # rglob: newer rembg stores models in sub-folders
     os.environ.setdefault("U2NET_HOME", str(MODEL_DIR))
 
 # Pillow warns above 100 million pixels and refuses above 200 million. Normal photos
@@ -140,6 +143,9 @@ except ImportError:
 
 class ImageReadError(Exception):
     """Raised when a file cannot be turned into a usable picture."""
+
+
+LOG = logging.getLogger("a2a")   # details go to the server log, never to the page
 
 
 class AIUnavailable(Exception):
@@ -982,25 +988,6 @@ def apply_regions(rgb: Image.Image, alpha: Image.Image,
     return Image.fromarray((np.clip(a, 0, 1) * 255).astype("uint8"))
 
 
-def local_person_union(rgb: Image.Image, alpha: Image.Image) -> Image.Image:
-    """Without the analysis service: add what a people-specific model finds.
-
-    A model trained only on people rarely drops trousers or shoes. If it finds a person
-    that overlaps the main cutout, its result is merged in.
-    """
-    from rembg import remove
-
-    person = remove(rgb, session=get_session("u2net_human_seg"), only_mask=True, post_process_mask=True)
-    p = np.asarray(person.convert("L").resize(rgb.size), dtype=np.float32) / 255.0
-    a = np.asarray(alpha, dtype=np.float32) / 255.0
-    person_area = float((p > 0.5).sum())
-    if person_area < 0.02 * p.size:
-        return alpha                                   # no person found
-    if float(((p > 0.5) & (a > 0.5)).sum()) / person_area < 0.3:
-        return alpha                                   # a different object, leave it alone
-    return Image.fromarray((np.maximum(a, p) * 255).astype("uint8"))
-
-
 def finish_smart(rgb: Image.Image, alpha: Image.Image, regions: dict | None, error: str | None,
                  instruction: str) -> tuple[Image.Image, list[str]]:
     """Apply what the analysis found (or explain why not) and say what happened in plain words."""
@@ -1014,12 +1001,7 @@ def finish_smart(rgb: Image.Image, alpha: Image.Image, regions: dict | None, err
         notes.append(f"Smart cutout could not use the online service ({error}), so the standard method was used.")
     elif instruction:
         notes.append("Written instructions are not switched on for this app yet, so only the standard method was used.")
-    if not LOW_MEMORY:                     # a second model would not fit on a small server
-        try:
-            return local_person_union(rgb, alpha), notes
-        except Exception:
-            pass
-    return alpha, notes
+    return alpha, notes                    # one small model only: no second download, fast start
 
 
 def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tuple[Image.Image, list[str]]:
@@ -1066,7 +1048,7 @@ def photo_cutout(rgb: Image.Image, soft: Image.Image, upscale: int, enhance: boo
 
 
 def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim_edges: bool,
-                 refine_edges: bool, smart: bool, instruction: str) -> dict:
+                 refine_edges: bool, smart: bool, instruction: str, grayscale: bool = False) -> dict:
     """Full pipeline: decode, find the subject, refine, enhance, encode.
 
     Three kinds of picture are handled differently:
@@ -1111,6 +1093,8 @@ def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim
             final, extra = photo_cutout(original, soft, upscale, enhance, trim_edges, refine_edges,
                                         smart, instruction, regions, error)
             notes.extend(extra)
+    if grayscale:
+        final = to_black_and_white(final)
     return {
         "png": to_png_bytes(final),
         "result_uri": image_uri(make_preview(final, 1000)),
@@ -1118,6 +1102,46 @@ def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim
         "size": final.size,
         "notes": notes,
         "mode": mode,
+    }
+
+
+def to_black_and_white(img: Image.Image) -> Image.Image:
+    """Make a picture black and white. Transparency is kept exactly as it was."""
+    if img.mode == "RGBA":
+        gray = ImageOps.grayscale(img.convert("RGB")).convert("RGB")
+        gray = gray.convert("RGBA")
+        gray.putalpha(img.getchannel("A"))
+        return gray
+    return ImageOps.grayscale(img.convert("RGB")).convert("RGB")
+
+
+def remaster_photo(rgb: Image.Image, upscale: int) -> Image.Image:
+    """Enhance and upscale a photo. The background is left alone."""
+    full = Image.new("L", rgb.size, 255)                      # nothing is transparent
+    rgb, dim = auto_exposure(rgb, full)
+    width, height = rgb.size
+    scale = min(float(upscale), OUTPUT_MAX_SIDE / max(width, height)) if upscale > 1 else 1.0
+    if scale > 1.01:
+        rgb = rgb.resize((round(width * scale), round(height * scale)), Image.Resampling.LANCZOS)
+    radius = 1.0 + 0.5 * max(scale - 1.0, 0.0)
+    rgb = rgb.filter(ImageFilter.UnsharpMask(radius=radius, percent=40 if dim else 80, threshold=2))
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
+    return ImageEnhance.Color(rgb).enhance(1.05)
+
+
+def run_remaster(data: bytes, upscale: int, grayscale: bool) -> dict:
+    """Decode, enhance, upscale and encode a photo without removing its background."""
+    original = cap_long_side(normalize(open_image(data)), MAX_WORK_SIDE)
+    final = remaster_photo(original, upscale)
+    if grayscale:
+        final = to_black_and_white(final)
+    return {
+        "png": to_png_bytes(final),
+        "result_uri": data_uri(to_jpeg_bytes(make_preview(final, 1000), 88), "image/jpeg"),
+        "original_uri": data_uri(to_jpeg_bytes(make_preview(original), 82), "image/jpeg"),
+        "size": final.size,
+        "notes": [],
+        "mode": "remaster",
     }
 
 
@@ -1267,7 +1291,7 @@ iframe { border: 0; color-scheme: normal; }
                color: var(--text); display: flex; align-items: center; }
 .app-head h1 .tag { background: var(--tag-bg); color: var(--tag-ink); padding: .06em .4em; border-radius: 6px; margin-right: .28em; }
 .progress { display: none; }
-.intro { margin: 0 0 1.1rem; color: var(--muted) !important; max-width: 60ch; }
+.intro-center { margin: 0 auto 1.3rem; text-align: center; color: var(--muted) !important; max-width: 46ch; }
 
 .stApp .stButton > button, .stApp .stDownloadButton > button {
   background: var(--surface) !important; color: var(--text) !important; border: 1px solid var(--border) !important;
@@ -1285,18 +1309,24 @@ iframe { border: 0; color-scheme: normal; }
 [data-testid="stAlert"], [data-testid="stAlert"] * { color: var(--text) !important; }
 .stSpinner, .stSpinner * { color: var(--text) !important; }
 
-.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; margin: .5rem 0 1rem; }
-.cell { margin: 0; }
+.pair { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin: .5rem 0 1rem; }
+.cell { margin: 0; flex: 1 1 260px; max-width: 340px; }
 .cell figcaption { text-align: center; font-size: 14px; margin-top: 6px; color: var(--muted); }
-.frame { position: relative; width: 100%; max-height: 75vh; overflow: hidden;
+.frame { width: 100%; overflow: hidden; line-height: 0;
          border: 1px solid var(--border); border-radius: 8px; margin: 0 auto; }
-.frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.frame img { display: block; width: 100%; height: auto; }
 .section-title { font-size: 1.05rem; margin: 1.1rem 0 .4rem; font-weight: 600; }
 .note { font-size: 14px; color: var(--muted); margin: .25rem 0; }
 
-.demo-wrap { display: flex; justify-content: center; margin: 0 0 1rem; }
-.demo { position: relative; width: 100%; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
-.demo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.hero { display: flex; justify-content: center; align-items: center; margin: 4px 0 22px; padding: 16px 0 6px; }
+.tile { margin: 0; width: min(44%, 250px); flex: none; transform: rotate(var(--tilt)); position: relative;
+        border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, .18); }
+.tile-photo { --tilt: -5deg; z-index: 1; }
+.tile-flower { --tilt: 4deg; z-index: 2; margin-left: -9%; margin-top: 26px; }
+.tile img { display: block; width: 100%; height: auto; }
+.demo { display: grid; }
+.demo > img { grid-area: 1 / 1; }
 .demo .before { clip-path: inset(0 0 0 50%); }
 .demo .bar { position: absolute; top: 0; bottom: 0; left: 50%; width: 3px; margin-left: -1.5px;
              background: #ffffff; box-shadow: 0 0 0 1px rgba(0,0,0,.35); }
@@ -1373,9 +1403,11 @@ ICON_SHARE = ('<svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx
 def header_html() -> str:
     """Title and a scroll-progress bar (the bar shows on phones only)."""
     return ('<div class="app-head"><h1><span class="tag">A2A</span>BG.Remove</h1>'
-            '<div class="progress"><i></i></div></div>'
-            '<p class="intro">Remove the background from any photo. Upload one, paste one or take a '
-            'picture, then download a clean transparent PNG.</p>')
+            '<div class="progress"><i></i></div></div>')
+
+
+INTRO = ("Remove the background from any photo. Upload one, paste one or take a "
+         "picture, then download a clean transparent PNG.")
 
 
 def dock_html() -> str:
@@ -1449,24 +1481,30 @@ def demo_images() -> dict | None:
                 DEMO_CUTOUT.write_bytes(cutout)
             except OSError:
                 pass
+        flower = data_uri(DEMO_FLOWER.read_bytes(), "image/webp") if DEMO_FLOWER.exists() else None
         return {"photo": data_uri(photo, "image/jpeg"), "cutout": compact_uri(cutout),
-                "size": Image.open(io.BytesIO(photo)).size}
+                "size": Image.open(io.BytesIO(photo)).size, "flower": flower}
     except Exception:
         return None   # the example is decoration, so never let it break the page
 
 
-def demo_hero_html(photo_uri: str, cutout_uri: str, size: tuple[int, int]) -> str:
-    """A looping example: a line sweeps across and the background disappears behind it."""
-    width, height = size
-    return (
-        '<div class="demo-wrap">'
-        '<div class="demo" role="img" aria-label="Example photo with its background being removed" '
-        f'style="aspect-ratio:{width}/{height};max-width:min(100%,calc(58vh*{width / height:.4f}));'
-        f'{backdrop_css()}">'
-        f'<img src="{cutout_uri}" alt="">'
-        f'<img class="before" src="{photo_uri}" alt="">'
-        '<div class="bar"></div></div></div>'
+def demo_hero_html(photo_uri: str, cutout_uri: str, size: tuple[int, int], flower_uri: str | None = None) -> str:
+    """Two small tilted pictures that overlap.
+
+    Left: the example photo, with a line sweeping across it while the background disappears.
+    Right: a still flower cut in half by an angled line, enhanced on one side and not on the other.
+    Each picture sets its own height, so nothing is ever cropped."""
+    photo = (
+        '<figure class="tile tile-photo"><div class="demo" role="img" '
+        f'aria-label="Example photo with its background being removed" style="{backdrop_css()}">'
+        f'<img src="{cutout_uri}" alt=""><img class="before" src="{photo_uri}" alt="">'
+        '<div class="bar"></div></div></figure>'
     )
+    flower = ""
+    if flower_uri:
+        flower = ('<figure class="tile tile-flower">'
+                  f'<img src="{flower_uri}" alt="A flower, enhanced on the left side and not enhanced on the right"></figure>')
+    return f'<div class="hero">{photo}{flower}</div><p class="intro-center">{INTRO}</p>'
 
 
 # ---------------------------------------------------------------------------
@@ -1502,7 +1540,7 @@ UI_HTML = r"""<!doctype html>
              stroke-linejoin:round; flex:none; }
   :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 
-  .box { position:relative; width:min(100%, 460px); aspect-ratio:1/1; margin:0 auto; overflow:hidden; box-sizing:border-box;
+  .box { position:relative; width:min(100%, 340px); aspect-ratio:1/1; margin:0 auto; overflow:hidden; box-sizing:border-box;
          border:1px solid var(--border); border-radius:8px; background-color:var(--surface);
          background-image:var(--chk-img); background-size:32px 32px;
          display:flex; align-items:center; justify-content:center; }
@@ -1538,7 +1576,8 @@ UI_HTML = r"""<!doctype html>
   textarea::placeholder { color:var(--muted); }
   textarea:disabled { opacity:.5; }
   .note { font-size:13px; color:var(--muted); margin:6px 0 0; }
-  .run { width:100%; margin-top:14px; min-height:46px; font-weight:600; }
+  .runrow { display:flex; gap:8px; margin-top:14px; }
+  .run { flex:1 1 0; min-height:46px; font-weight:600; }
   .row { display:flex; flex-wrap:wrap; gap:8px; }
   .row .btn { flex:1 1 0; min-width:120px; }
   .sw { width:16px; height:16px; border-radius:4px; border:1px solid var(--border); display:inline-block; }
@@ -1671,7 +1710,7 @@ UI_HTML = r"""<!doctype html>
 
   // The box takes the shape of the photo, so there is never empty checkerboard around it.
   function boxStyle(ratio) {
-    const width = Math.round(Math.min(520, 600 * ratio));
+    const width = Math.round(Math.min(340, 400 * ratio));
     return 'width:min(100%,' + width + 'px);aspect-ratio:' + ratio + ';';
   }
 
@@ -1735,14 +1774,14 @@ UI_HTML = r"""<!doctype html>
   }
 
   // ============================ options: choices + run ============================
-  const opt = { upscale:2, sharpen:true, trim:true, refine:false, smart:true, detail:false, describe:"", run:0, pending:0 };
+  const opt = { upscale:2, sharpen:true, trim:true, refine:false, smart:true, detail:false, bw:false, describe:"", run:0, mode:"remove", pending:0 };
   let describeTimer = null;
-  function emitOpts() { setValue({ upscale:opt.upscale, sharpen:opt.sharpen, trim:opt.trim, refine:opt.refine, smart:opt.smart, detail:opt.detail, describe:opt.describe, run:opt.run }); }
+  function emitOpts() { setValue({ upscale:opt.upscale, sharpen:opt.sharpen, trim:opt.trim, refine:opt.refine, smart:opt.smart, detail:opt.detail, bw:opt.bw, describe:opt.describe, run:opt.run, mode:opt.mode }); }
 
   function renderOpts() {
     if (opt.pending && (args.done || 0) >= opt.pending) opt.pending = 0;
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
-                     ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"]];
+                     ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"], ["bw", "Black and white"]];
     if (args.detail_ok) toggles.push(["detail", "More detail (slower)"]);
     let html = '<div class="opts"><span class="lbl">Upscale</span><div class="slider"><div class="ticks">';
     [1, 2, 3, 4].forEach(n => {
@@ -1759,7 +1798,8 @@ UI_HTML = r"""<!doctype html>
         '<p class="note">' + (opt.smart ? 'Smart cutout sends a smaller copy of your photo to Google to understand it. Turn it off to keep the photo on this server.' : 'Smart cutout is off, so the description is ignored.') + '</p>';
     }
     const disabled = !args.has_photo || opt.pending;
-    html += '<button class="btn primary run" data-run="1"' + (disabled ? ' disabled' : '') + '>' + (opt.pending ? 'Working...' : 'Remove background') + '</button></div>';
+    html += '<div class="runrow"><button class="btn primary run" data-run="remove"' + (disabled ? ' disabled' : '') + '>' + (opt.pending && opt.mode === "remove" ? 'Working...' : 'Remove background') + '</button>' +
+            '<button class="btn run" data-run="remaster"' + (disabled ? ' disabled' : '') + '>' + (opt.pending && opt.mode === "remaster" ? 'Working...' : esc(args.remaster_label || "Remaster")) + '</button></div></div>';
     root.innerHTML = html;
     const slider = document.getElementById("up");
     const showUp = () => root.querySelectorAll(".tick").forEach(t => t.classList.toggle("on", +t.getAttribute("data-up") === opt.upscale));
@@ -1773,10 +1813,11 @@ UI_HTML = r"""<!doctype html>
       desc.addEventListener("input", () => { opt.describe = desc.value; clearTimeout(describeTimer); describeTimer = setTimeout(emitOpts, 600); });
       desc.addEventListener("blur", () => { clearTimeout(describeTimer); emitOpts(); });
     }
-    root.querySelector("[data-run]").addEventListener("click", () => {
+    root.querySelectorAll("[data-run]").forEach(btn => btn.addEventListener("click", () => {
       const d = document.getElementById("desc"); if (d) opt.describe = d.value;
+      opt.mode = btn.getAttribute("data-run");
       opt.run += 1; opt.pending = opt.run; emitOpts(); renderOpts();
-    });
+    }));
     resize();
   }
 
@@ -1930,22 +1971,30 @@ def run_removal(opts: dict) -> None:
     if run <= state.get("last_run", 0) or not state.get("photo"):
         return
     state["last_run"] = run
+    remaster = opts.get("mode") == "remaster"
     try:
         upscale = min(4, max(1, int(opts.get("upscale", 2))))
-        with st.spinner("Removing the background. The first run downloads the model, so it can take a minute."):
-            state["result"] = run_pipeline(
-                state["photo"], DETAIL_MODEL if (opts.get("detail") and not LOW_MEMORY) else DEFAULT_MODEL, upscale, bool(opts.get("sharpen", True)),
-                bool(opts.get("trim", True)), bool(opts.get("refine", False)),
-                bool(opts.get("smart", True)), str(opts.get("describe", "")),
-            )
+        grayscale = bool(opts.get("bw", False))
+        if remaster:
+            with st.spinner("Working on your photo."):
+                state["result"] = run_remaster(state["photo"], upscale, grayscale)
+        else:
+            with st.spinner("Removing the background. The first run downloads the model, so it can take a minute."):
+                state["result"] = run_pipeline(
+                    state["photo"], DETAIL_MODEL if (opts.get("detail") and not LOW_MEMORY) else DEFAULT_MODEL, upscale,
+                    bool(opts.get("sharpen", True)), bool(opts.get("trim", True)), bool(opts.get("refine", False)),
+                    bool(opts.get("smart", True)), str(opts.get("describe", "")), grayscale,
+                )
         state["run_error"] = None
         state["show_bg"] = False
     except ImageReadError as exc:
         state["run_error"] = str(exc)
     except MemoryError:
         state["run_error"] = "This photo needs more memory than is available. Try 1x upscale."
-    except Exception as exc:
-        state["run_error"] = f"The background could not be removed ({type(exc).__name__}). Please try again."
+    except Exception:
+        LOG.exception("Processing failed")     # the full details stay in the server log
+        state["run_error"] = ("The photo could not be processed. Please try again, or try 1x upscale. "
+                              "If it keeps happening, the app owner can read the cause in the server log.")
     state["done"] = run
     st.rerun()
 
@@ -1958,6 +2007,15 @@ def render_results(ui) -> None:
     result_uri = result["result_uri"]
 
     st.markdown('<div class="section-title">Result</div>', unsafe_allow_html=True)
+    if result.get("mode") == "remaster":      # no transparency here, so no backdrop or background choices
+        st.markdown('<div class="pair">' + frame_html(original_uri, result["size"], "", "Original")
+                    + frame_html(result_uri, result["size"], "", "Enhanced") + "</div>", unsafe_allow_html=True)
+        width, height = result["size"]
+        st.caption(f"Output size: {width} x {height} px.")
+        stem = safe_stem(state.get("photo_name", "photo"))
+        st.download_button("Download enhanced PNG", data=result["png"],
+                           file_name=f"{stem}-enhanced.png", mime="image/png", key="download_remaster")
+        return
     st.markdown('<div class="note">Preview background</div>', unsafe_allow_html=True)
     choice = ui(kind="bgpick", mode="preview", key="bgpick_preview", default=None) or {}
     kind = choice.get("kind") if choice.get("kind") in ("checker", "dark", "color", "image") else "checker"
@@ -2032,11 +2090,14 @@ def render_app() -> None:
     handle_new_photo(shot)
 
     opts = ui(kind="options", has_photo=bool(state.get("photo")), ai=ai_available(), detail_ok=not LOW_MEMORY,
-              done=state.get("done", 0), key="options", default=None)
+              done=state.get("done", 0), remaster_label=REMASTER_LABEL, key="options", default=None)
 
     demo = demo_images()
     if demo:
-        hero_slot.markdown(demo_hero_html(demo["photo"], demo["cutout"], demo["size"]), unsafe_allow_html=True)
+        hero_slot.markdown(demo_hero_html(demo["photo"], demo["cutout"], demo["size"], demo.get("flower")),
+                           unsafe_allow_html=True)
+    else:
+        hero_slot.markdown(f'<p class="intro-center">{INTRO}</p>', unsafe_allow_html=True)
 
     if isinstance(opts, dict):
         run_removal(opts)

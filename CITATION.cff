@@ -8,8 +8,8 @@ type: software
 authors:
   - given-names: "Anade"
     family-names: "A’Acharo"
-version: 1.4.0
-date-released: 2026-12-03
+version: 1.5.0
+date-released: 2026-12-08
 license: MIT
 repository-code: "https://github.com/AAchar-0/background-remover"
 url: "https://anade-background-remover.streamlit.app"
