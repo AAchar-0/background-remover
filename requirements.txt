@@ -2,6 +2,6 @@ streamlit>=1.40
 rembg[cpu]>=2.0.60
 onnxruntime>=1.20
 opencv-python-headless>=4.9
-Pillow>=10.0
+Pillow>=13.0.0
 numpy
 pillow-heif
