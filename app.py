@@ -92,7 +92,9 @@ ALPHA_FLOOR = 32           # opacity below this (out of 255) is treated as empty
 APP_DIR = Path(__file__).resolve().parent
 DEMO_PHOTO = APP_DIR / "assets" / "demo.jpg"
 DEMO_CUTOUT = APP_DIR / "assets" / "demo_cutout.png"
-DEMO_FLOWER = APP_DIR / "assets" / "flower_split.webp"   # made once by tools/make_flower.py
+STATIC_DIR = APP_DIR / "static"   # small hero pictures, served as files (made by tools/make_hero.py and tools/make_flower.py)
+HERO_FILES = {"photo": "hero-photo.jpg", "cutout": "hero-cutout.webp", "flower": "hero-flower.webp"}
+HERO_SIZE = (520, 520)
 AI_TIME_LIMIT = 25   # seconds to wait for the online analysis before using the standard cutout
 REMASTER_LABEL = "Remaster"   # one word for the enhance-and-upscale-only action; change it here
 
@@ -119,7 +121,7 @@ def detect_low_memory() -> bool:
 # Small servers get a lighter model and smaller working sizes so the app stays inside its limits.
 LOW_MEMORY = detect_low_memory()
 # silueta is u2net pruned to 43 MB: near-u2net quality, much faster to load and to run.
-# isnet-general-use (170 MB, 1024 px input) is sharper but slower, and is offered as "More detail".
+# isnet-general-use (170 MB, 1024 px input) is sharper but slower. It is no longer offered in the page.
 DEFAULT_MODEL = os.environ.get("BG_MODEL") or "silueta"
 DETAIL_MODEL = "isnet-general-use"
 MAX_WORK_SIDE = 1600                              # longest side (pixels) the cutout is worked at
@@ -639,6 +641,28 @@ def model_store() -> dict:
     return store
 
 
+def usable_cpus() -> int:
+    """How many CPU cores this process may really use. os.cpu_count() reports the whole host,
+    but a hosted container is limited to a share of it. Asking for more threads than that makes
+    the model slower, not faster."""
+    try:
+        count = len(os.sched_getaffinity(0))
+    except AttributeError:
+        count = os.cpu_count() or 1
+    for quota_file, period_file in (("/sys/fs/cgroup/cpu.max", None),
+                                    ("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us")):
+        try:
+            if period_file is None:
+                quota, period = Path(quota_file).read_text().split()[:2]
+            else:
+                quota, period = Path(quota_file).read_text().strip(), Path(period_file).read_text().strip()
+            if quota not in ("max", "-1") and int(quota) > 0:
+                count = min(count, max(1, -(-int(quota) // int(period))))     # round up
+        except (OSError, ValueError):
+            continue
+    return max(1, count)
+
+
 class DirectSession:
     """Runs the bundled silueta model with onnxruntime alone.
 
@@ -654,7 +678,8 @@ class DirectSession:
         import onnxruntime as ort
 
         options = ort.SessionOptions()
-        options.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+        options.intra_op_num_threads = min(4, usable_cpus())
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")   # idle threads sleep instead of burning CPU
         self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
 
@@ -1091,7 +1116,7 @@ def photo_cutout(rgb: Image.Image, soft: Image.Image, upscale: int, enhance: boo
     alpha = clean_alpha(alpha, fill_holes=not refine_edges)   # carved gaps must stay open
     cover = float((np.asarray(alpha) > 127).mean())
     if cover < 0.005:
-        notes.append("No clear subject was found. Try Smart cutout, More detail, or a different photo.")
+        notes.append("No clear subject was found. Try Smart cutout or a different photo.")
     elif cover > 0.995:
         notes.append("The whole picture was kept, because there was no background to remove.")
     return finish_cutout(rgb, alpha, upscale, enhance, trim_edges, refine_edges, "photo"), notes
@@ -1276,9 +1301,12 @@ def sweep_keyframes() -> str:
     for seconds, position in plan:
         clock += seconds
         points.append((clock / total * 100, position))
-    photo = "".join(f"{t:.3f}%{{clip-path:inset(0 0 0 {p}%)}}" for t, p in points)
-    bar = "".join(f"{t:.3f}%{{left:{p}%}}" for t, p in points)
-    return (f"@keyframes wipe-photo{{{photo}}}@keyframes wipe-bar{{{bar}}}", total)
+    # Moving a layer with transform runs on the GPU, so the sweep stays smooth on a busy phone.
+    # The cover layer slides right by p percent and the picture inside slides left by the same
+    # amount, so the photo stays still while the cover reveals it.
+    forward = "".join(f"{t:.3f}%{{transform:translateX({p}%)}}" for t, p in points)
+    back = "".join(f"{t:.3f}%{{transform:translateX(-{p}%)}}" for t, p in points)
+    return (f"@keyframes wipe-fwd{{{forward}}}@keyframes wipe-back{{{back}}}", total)
 
 
 def token_css() -> str:
@@ -1386,14 +1414,16 @@ iframe { border: 0; color-scheme: normal; }
 .tile-photo { --tilt: -5deg; z-index: 1; }
 .tile-flower { --tilt: 4deg; z-index: 2; margin-left: -9%; margin-top: 26px; }
 .tile img { display: block; width: 100%; height: auto; }
-.demo { display: grid; }
-.demo > img { grid-area: 1 / 1; }
-.demo .before { clip-path: inset(0 0 0 50%); }
-.demo .bar { position: absolute; top: 0; bottom: 0; left: 50%; width: 3px; margin-left: -1.5px;
+.demo { display: grid; position: relative; overflow: hidden; }
+.demo > * { grid-area: 1 / 1; }
+.demo .reveal { overflow: hidden; transform: translateX(50%); }
+.demo .reveal img { transform: translateX(-50%); }
+.demo .lane { position: relative; pointer-events: none; transform: translateX(50%); }
+.demo .bar { position: absolute; top: 0; bottom: 0; left: 0; width: 3px; margin-left: -1.5px;
              background: #ffffff; box-shadow: 0 0 0 1px rgba(0,0,0,.35); }
 @media (prefers-reduced-motion: no-preference) {
-  .demo .before { animation: wipe-photo var(--sweep) linear infinite; }
-  .demo .bar { animation: wipe-bar var(--sweep) linear infinite; }
+  .demo .reveal, .demo .lane { animation: wipe-fwd var(--sweep) linear infinite; will-change: transform; }
+  .demo .reveal img { animation: wipe-back var(--sweep) linear infinite; will-change: transform; }
 }
 
 .dock { position: fixed; left: 50%; transform: translateX(-50%); z-index: 1001; display: flex; gap: 16px;
@@ -1525,14 +1555,31 @@ def compact_uri(png_bytes: bytes) -> str:
         return data_uri(png_bytes, "image/png")
 
 
+def static_serving_on() -> bool:
+    try:
+        return bool(st.get_option("server.enableStaticServing"))
+    except Exception:
+        return False
+
+
 @st.cache_resource(show_spinner=False)
 def demo_images() -> dict | None:
-    """Load the example photo and its cutout for the animation at the top of the page.
+    """The pictures for the top of the page.
 
-    If assets/demo_cutout.png does not exist yet it is made once with the real model."""
-    if not DEMO_PHOTO.exists():
-        return None
+    Preferred: small files in static/, which the browser downloads in parallel and keeps in its
+    cache. If static serving is off, the same files are embedded in the page instead. If the files
+    are missing, the older route (assets/demo.jpg and its cutout) is used."""
     try:
+        files = {key: STATIC_DIR / name for key, name in HERO_FILES.items()}
+        if all(path.exists() for path in files.values()):
+            if static_serving_on():
+                urls = {key: f"app/static/{path.name}?v={path.stat().st_size}" for key, path in files.items()}
+            else:
+                mime = {"photo": "image/jpeg", "cutout": "image/webp", "flower": "image/webp"}
+                urls = {key: data_uri(path.read_bytes(), mime[key]) for key, path in files.items()}
+            return {**urls, "size": HERO_SIZE}
+        if not DEMO_PHOTO.exists():
+            return None
         photo = DEMO_PHOTO.read_bytes()
         if DEMO_CUTOUT.exists():
             cutout = DEMO_CUTOUT.read_bytes()
@@ -1542,9 +1589,8 @@ def demo_images() -> dict | None:
                 DEMO_CUTOUT.write_bytes(cutout)
             except OSError:
                 pass
-        flower = data_uri(DEMO_FLOWER.read_bytes(), "image/webp") if DEMO_FLOWER.exists() else None
         return {"photo": data_uri(photo, "image/jpeg"), "cutout": compact_uri(cutout),
-                "size": Image.open(io.BytesIO(photo)).size, "flower": flower}
+                "size": Image.open(io.BytesIO(photo)).size, "flower": None}
     except Exception:
         return None   # the example is decoration, so never let it break the page
 
@@ -1554,17 +1600,22 @@ def demo_hero_html(photo_uri: str, cutout_uri: str, size: tuple[int, int], flowe
 
     Left: the example photo, with a line sweeping across it while the background disappears.
     Right: a still flower cut in half by an angled line, enhanced on one side and not on the other.
-    Each picture sets its own height, so nothing is ever cropped."""
+    Each picture sets its own height, so nothing is ever cropped. Every image has its width and
+    height written out, so the page does not jump while it loads."""
+    width, height = size
+    dims = f'width="{width}" height="{height}"'
     photo = (
         '<figure class="tile tile-photo"><div class="demo" role="img" '
         f'aria-label="Example photo with its background being removed" style="{backdrop_css()}">'
-        f'<img src="{cutout_uri}" alt=""><img class="before" src="{photo_uri}" alt="">'
-        '<div class="bar"></div></div></figure>'
+        f'<img src="{cutout_uri}" alt="" {dims} decoding="async" fetchpriority="high">'
+        f'<div class="reveal"><img src="{photo_uri}" alt="" {dims} decoding="async" fetchpriority="high"></div>'
+        '<div class="lane"><div class="bar"></div></div></div></figure>'
     )
     flower = ""
     if flower_uri:
         flower = ('<figure class="tile tile-flower">'
-                  f'<img src="{flower_uri}" alt="A flower, enhanced on the left side and not enhanced on the right"></figure>')
+                  f'<img src="{flower_uri}" width="{HERO_SIZE[0]}" height="{HERO_SIZE[1]}" decoding="async" '
+                  'alt="A flower, enhanced on the left side and not enhanced on the right"></figure>')
     return f'<div class="hero">{photo}{flower}</div><div class="intro-wrap"><p class="intro-center">{INTRO}</p></div>'
 
 
@@ -1852,7 +1903,6 @@ UI_HTML = r"""<!doctype html>
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
                      ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"]];
     const second = [["bw", "Convert to black and white"]];
-    if (args.detail_ok) second.push(["detail", "More detail (slower)"]);
     const toggleButton = ([key, label]) => '<button class="btn' + (opt[key] ? ' on' : '') +
       '" data-tg="' + key + '" aria-pressed="' + opt[key] + '">' + label + '</button>';
     let html = '<div class="opts"><span class="lbl">Upscale</span><div class="scale" id="scale" role="slider" tabindex="0" ' +

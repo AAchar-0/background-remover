@@ -4,5 +4,9 @@ gatherUsageStats = false
 [client]
 toolbarMode = "minimal"
 
+[server]
+# Serves the small hero pictures in the static folder as ordinary files.
+enableStaticServing = true
+
 [theme]
 primaryColor = "#0f766e"

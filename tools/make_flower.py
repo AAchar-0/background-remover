@@ -1,4 +1,4 @@
-"""Build assets/flower_split.webp, the still picture shown beside the animated photo on the home page.
+"""Build static/hero-flower.webp, the still picture shown beside the animated photo on the home page.
 
 One angled line cuts the flower in half. The left half is the flower after the app's own
 enhancement (the same code the Remaster action uses). The right half is a dulled, softened copy
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from app import remaster_photo          # the app's own enhancement
 
-SIZE = 720                              # the finished picture is square
+SIZE = 520                              # the finished picture is square
 ANGLE_SPREAD = 0.125                    # how far the line leans: 12.5 percent of the width at the top and bottom
 
 
@@ -52,8 +52,9 @@ def main() -> None:
     draw = ImageDraw.Draw(merged)
     lean = int(SIZE * ANGLE_SPREAD)
     draw.line([(SIZE // 2 + lean, -4), (SIZE // 2 - lean, SIZE + 4)], fill=(255, 255, 255), width=4)
-    out = ROOT / "assets" / "flower_split.webp"
-    merged.save(out, format="WEBP", quality=88, method=6)
+    out = ROOT / "static" / "hero-flower.webp"
+    out.parent.mkdir(exist_ok=True)
+    merged.save(out, format="WEBP", quality=86, method=6)
     print("Saved:", out.name, out.stat().st_size // 1024, "KB")
 
 

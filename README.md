@@ -76,7 +76,7 @@ These are optional environment variables. On Streamlit Community Cloud, add them
 | `BG_MODEL` | The background model: `silueta` (default, 43 MB), `u2netp` (smallest), `isnet-general-use` (more detail) |
 | `LOW_MEMORY` | `1` forces the small-server mode, `0` turns it off |
 
-The default model (silueta) is run directly with onnxruntime, so the app does not wait for rembg and its heavy imports to load. The online Smart cutout analysis is limited to 25 seconds, after which the standard cutout is used. Timings for each step are printed in the server log (`[a2a] ...` lines).
+The default model (silueta) is run directly with onnxruntime, so the app does not wait for rembg and its heavy imports to load. The online Smart cutout analysis is limited to 25 seconds, after which the standard cutout is used. Timings for each step are printed in the server log (`[a2a] ...` lines). The home page pictures are small files in `static/` (about 115 KB in all), served by Streamlit and cached by the browser, instead of being embedded in every page update. The number of processor threads follows the limit of the server, because asking for more than the server allows makes the model slower.
 
 Small servers are detected automatically. Photos are worked at up to 1600 px, results are capped at 3200 px (4096 px elsewhere), and the optional second models are not loaded. Memory use stays near 300 MB however large the photo is.
 
@@ -91,7 +91,7 @@ git commit -m "Add the model"
 git push
 ```
 
-The app uses any `.onnx` file found under the `models` folder automatically, including the sub-folder that rembg creates. Only the small silueta model is kept in the repository. The `.gitignore` file keeps any other downloaded model out of Git, because GitHub rejects files over 100 MB. The "More detail (slower)" button (local machines only) uses `isnet-general-use`, which is downloaded on first use.
+The app uses any `.onnx` file found under the `models` folder automatically, including the sub-folder that rembg creates. Only the small silueta model is kept in the repository. The `.gitignore` file keeps any other downloaded model out of Git, because GitHub rejects files over 100 MB.
 
 ## Usage
 
@@ -124,10 +124,13 @@ requirements.txt                    Python dependencies
 assets/demo.jpg                     Example photo shown on the home page
 assets/demo_cutout.png              Its cutout, used by the animation
 assets/flower.jpg                   Source of the still flower picture
-assets/flower_split.webp            The flower picture, enhanced on one side only
+static/hero-photo.jpg               Small home page pictures, served as files
+static/hero-cutout.webp
+static/hero-flower.webp             The flower picture, enhanced on one side only
 models/                             Optional model files kept in the repository
 tools/get_model.py                  Downloads the model into models/
-tools/make_flower.py                Rebuilds assets/flower_split.webp
+tools/make_hero.py                  Rebuilds the small photo and cutout in static/
+tools/make_flower.py                Rebuilds static/hero-flower.webp
 .streamlit/config.toml              Interface settings
 .streamlit/secrets.toml.example     Template for the optional API key
 CITATION.cff                        Citation metadata
