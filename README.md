@@ -16,7 +16,7 @@ A web app that removes the background from any photo and returns a clean, enhanc
 - **Preview.** Compare the original with the result on a checkerboard, a dark background, a colour or your own picture.
 - **Change the background.** Place the cutout on a colour or a picture you browse for, and download the result.
 - **Black and white.** One button turns the result black and white. Transparency is kept.
-- **Remaster.** A separate button enhances and upscales a photo without touching its background, and has its own download button.
+- **Enhance and upscale.** A separate button enhances a photo without touching its background, and has its own download button. With the upscale bar at 1x the button reads "Enhance and upscale" and enlarges the photo 2x. With the bar at 2x to 4x it reads "Enhance" and uses the size you chose.
 - **Light and dark themes.** The device theme is used by default and can be switched with the button at the bottom of the page.
 
 ## Getting started
@@ -98,7 +98,7 @@ The app uses any `.onnx` file found under the `models` folder automatically, inc
 1. Add a photo with **Upload photo**, **Paste here** or **Camera**, or drop one onto the box.
 2. Drag the upscale slider (1x to 4x) and choose the finishing options.
 3. Optionally describe what to remove or keep.
-4. Press **Remove background**, or press **Remaster** to only enhance and upscale the photo.
+4. Press **Remove background**, or press **Enhance** (or **Enhance and upscale**) to improve the photo without removing its background.
 5. Check the result against the checkerboard, dark, colour or picture preview.
 6. Press **Download PNG**, or **Change background** to place the cutout on a new background first.
 

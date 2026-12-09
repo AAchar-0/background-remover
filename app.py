@@ -1356,7 +1356,7 @@ iframe { border: 0; color-scheme: normal; }
 
 .stApp .stButton > button, .stApp .stDownloadButton > button {
   background: var(--surface) !important; color: var(--text) !important; border: 1px solid var(--border) !important;
-  border-radius: 6px !important; padding: .65rem 1rem; font: inherit; width: 100%; box-shadow: none; }
+  border-radius: 10px !important; padding: .65rem 1rem; font: inherit; width: 100%; box-shadow: none; }
 .stApp .stButton > button:hover, .stApp .stDownloadButton > button:hover { border-color: var(--accent) !important; }
 .stApp .stButton > button p, .stApp .stDownloadButton > button p { color: inherit !important; }
 .stApp .st-key-download_png button, .stApp .st-key-download_composite button {
@@ -1590,10 +1590,10 @@ UI_HTML = r"""<!doctype html>
   [hidden] { display:none !important; }
   button, input, textarea { font:inherit; color:inherit; }
   .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:40px; padding:8px 14px;
-         background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:6px;
+         background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:10px;
          cursor:pointer; line-height:1.2; text-align:center; box-sizing:border-box; }
   .btn:hover { border-color:var(--accent); }
-  .btn.on { outline:2px solid var(--accent); outline-offset:-1px; border-color:var(--accent); }
+  .btn.on { outline:2px solid var(--accent); outline-offset:-2px; border-color:var(--accent); }
   .btn:disabled { opacity:.5; cursor:not-allowed; }
   .btn.primary { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); }
   .btn.sm { min-height:36px; padding:6px 10px; font-size:14px; }
@@ -1619,29 +1619,35 @@ UI_HTML = r"""<!doctype html>
   .camrow { position:absolute; left:8px; right:8px; bottom:8px; display:flex; gap:6px; flex-wrap:wrap; justify-content:center; }
   .loading { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
              background:var(--bg); opacity:.88; }
-  .msg { max-width:460px; margin:8px auto 0; font-size:14px; color:var(--muted); min-height:1em; }
+  .msg { max-width:460px; margin:6px auto 0; font-size:14px; color:var(--muted); }
+  .msg:empty { display:none; }
 
   .opts { max-width:920px; margin:0 auto; }
   .lbl { font-size:14px; color:var(--muted); margin:10px 0 6px; display:block; }
-  .slider { position:relative; padding:28px 14px 0; box-sizing:border-box; }
-  .ticks { position:absolute; left:14px; right:14px; top:0; height:26px; }
-  .tick { position:absolute; top:0; transform:translateX(-50%); background:none; border:0; padding:2px 6px;
-          color:var(--muted); cursor:pointer; font-size:14px; }
-  .tick.on { color:var(--text); font-weight:700; }
-  input[type=range] { width:100%; margin:0; height:28px; accent-color:var(--accent); cursor:pointer; background:transparent; }
+  .opts > .lbl:first-child { margin-top:0; }
+  .scale { position:relative; height:44px; margin:2px 0 6px; touch-action:none; cursor:pointer; user-select:none; }
+  .rail { position:absolute; left:19px; right:19px; top:19px; height:6px; border-radius:3px; background:var(--border); }
+  .fill { position:absolute; left:19px; top:19px; height:6px; border-radius:3px; background:var(--accent); }
+  .dot { position:absolute; top:5px; width:34px; height:34px; box-sizing:border-box; border-radius:50%; transform:translateX(-50%);
+         display:flex; align-items:center; justify-content:center; font-size:13px; font-weight:600;
+         background:var(--surface); color:var(--muted); border:2px solid var(--border); }
+  .dot.done { border-color:var(--accent); color:var(--text); }
+  .dot.on { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+  .scale:focus-visible { outline:2px solid var(--accent); outline-offset:3px; border-radius:22px; }
   .grid4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; }
   .grid4 .btn { width:100%; min-height:44px; }
   .grid4.tg .btn, .tg2 .btn { height:46px; min-height:46px; padding:3px 5px; line-height:1.15; font-size:13px; overflow:hidden;
                               overflow-wrap:normal; word-break:normal; }
   .tg2 { display:flex; gap:10px; margin-top:10px; }
+  .tg2 .btn { height:36px; min-height:36px; padding:2px 8px; }
   .tg2 .btn { flex:1 1 0; }
   textarea { width:100%; box-sizing:border-box; min-height:64px; padding:10px 12px; resize:vertical; background:var(--surface);
-             color:var(--text); border:1px solid var(--border); border-radius:6px; }
+             color:var(--text); border:1px solid var(--border); border-radius:8px; }
   textarea::placeholder { color:var(--muted); }
   textarea:disabled { opacity:.5; }
   .note { font-size:13px; color:var(--muted); margin:6px 0 0; }
-  .runrow { display:flex; gap:12px; margin-top:16px; }
-  .run { flex:1 1 0; min-height:46px; font-weight:600; }
+  .runrow { display:flex; gap:12px; margin-top:14px; }
+  .run { flex:1 1 0; min-height:38px; padding:5px 10px; font-size:14px; font-weight:600; }
   .row { display:flex; flex-wrap:wrap; gap:8px; }
   .row .btn { flex:1 1 0; min-width:120px; }
   .sw { width:16px; height:16px; border-radius:4px; border:1px solid var(--border); display:inline-block; }
@@ -1660,7 +1666,7 @@ UI_HTML = r"""<!doctype html>
   // ---- talking to Streamlit (a component receives messages through postMessage) ----
   function post(type, extra) { window.parent.postMessage(Object.assign({ isStreamlitMessage:true, type:type }, extra || {}), "*"); }
   function setValue(v) { post("streamlit:setComponentValue", { value:v, dataType:"json" }); }
-  function resize() { post("streamlit:setFrameHeight", { height: kind === "chrome" ? 0 : Math.ceil(root.getBoundingClientRect().height) + 10 }); }
+  function resize() { post("streamlit:setFrameHeight", { height: kind === "chrome" ? 0 : Math.ceil(root.getBoundingClientRect().height) + 4 }); }
   new ResizeObserver(resize).observe(root);
 
   // ---- follow the page's theme: copy its colour variables into this frame ----
@@ -1845,15 +1851,18 @@ UI_HTML = r"""<!doctype html>
     if (opt.pending && (args.done || 0) >= opt.pending) opt.pending = 0;
     const toggles = [["sharpen", "Sharpen and improve colors"], ["trim", "Clean up edges"],
                      ["refine", "Refine hair, fur and leaves"], ["smart", "Smart cutout"]];
-    const second = [["bw", "Black and white"]];
+    const second = [["bw", "Convert to black and white"]];
     if (args.detail_ok) second.push(["detail", "More detail (slower)"]);
     const toggleButton = ([key, label]) => '<button class="btn' + (opt[key] ? ' on' : '') +
       '" data-tg="' + key + '" aria-pressed="' + opt[key] + '">' + label + '</button>';
-    let html = '<div class="opts"><span class="lbl">Upscale</span><div class="slider"><div class="ticks">';
+    let html = '<div class="opts"><span class="lbl">Upscale</span><div class="scale" id="scale" role="slider" tabindex="0" ' +
+      'aria-label="Upscale" aria-valuemin="1" aria-valuemax="4" aria-valuenow="' + opt.upscale + '" aria-valuetext="' + opt.upscale + 'x">' +
+      '<div class="rail"></div><div class="fill" style="width:calc((100% - 38px) * ' + ((opt.upscale - 1) / 3) + ')"></div>';
     [1, 2, 3, 4].forEach(n => {
-      html += '<button class="tick' + (opt.upscale === n ? ' on' : '') + '" data-up="' + n + '" style="left:calc(8px + (100% - 16px) * ' + ((n - 1) / 3) + ')">' + n + 'x</button>';
+      html += '<span class="dot' + (n < opt.upscale ? ' done' : '') + (n === opt.upscale ? ' on' : '') + '" data-up="' + n +
+              '" style="left:calc(19px + (100% - 38px) * ' + ((n - 1) / 3) + ')">' + n + 'x</span>';
     });
-    html += '</div><input type="range" id="up" min="1" max="4" step="1" value="' + opt.upscale + '" aria-label="Upscale"></div>' +
+    html += '</div>' +
             '<span class="lbl">Finishing</span><div class="grid4 tg" role="group" aria-label="Finishing">';
     html += toggles.map(toggleButton).join('') + '</div><div class="tg2">' + second.map(toggleButton).join('') + '</div>';
     if (args.ai) {
@@ -1864,14 +1873,35 @@ UI_HTML = r"""<!doctype html>
     }
     const disabled = !args.has_photo || opt.pending;
     html += '<div class="runrow"><button class="btn primary run" data-run="remove"' + (disabled ? ' disabled' : '') + '>' + (opt.pending && opt.mode === "remove" ? 'Working...' : 'Remove background') + '</button>' +
-            '<button class="btn run" data-run="remaster"' + (disabled ? ' disabled' : '') + '>' + (opt.pending && opt.mode === "remaster" ? 'Working...' : esc(args.remaster_label || "Remaster")) + '</button></div></div>';
+            '<button class="btn run" data-run="remaster"' + (disabled ? ' disabled' : '') + '>' + (opt.pending && opt.mode === "remaster" ? 'Working...' : (opt.upscale > 1 ? 'Enhance' : 'Enhance and upscale')) + '</button></div></div>';
     root.innerHTML = html;
-    const slider = document.getElementById("up");
-    const showUp = () => root.querySelectorAll(".tick").forEach(t => t.classList.toggle("on", +t.getAttribute("data-up") === opt.upscale));
-    slider.addEventListener("input", () => { opt.upscale = +slider.value; showUp(); });
-    slider.addEventListener("change", () => { opt.upscale = +slider.value; showUp(); emitOpts(); });
-    root.querySelectorAll(".tick").forEach(t => t.addEventListener("click", () => {
-      opt.upscale = +t.getAttribute("data-up"); slider.value = opt.upscale; showUp(); emitOpts(); }));
+    const scale = document.getElementById("scale");
+    const setUp = (n, send) => {
+      n = Math.min(4, Math.max(1, n));
+      if (n !== opt.upscale) {
+        opt.upscale = n;
+        scale.setAttribute("aria-valuenow", n); scale.setAttribute("aria-valuetext", n + "x");
+        scale.querySelector(".fill").style.width = "calc((100% - 38px) * " + ((n - 1) / 3) + ")";
+        scale.querySelectorAll(".dot").forEach(d => { const v = +d.getAttribute("data-up");
+          d.classList.toggle("on", v === n); d.classList.toggle("done", v < n); });
+        const rem = root.querySelector('[data-run="remaster"]');       // its wording depends on the scale
+        if (rem && !opt.pending) rem.textContent = n > 1 ? "Enhance" : "Enhance and upscale";
+      }
+      if (send) emitOpts();
+    };
+    const fromPointer = e => { const r = scale.getBoundingClientRect();
+      setUp(Math.round((e.clientX - r.left - 19) / (r.width - 38) * 3) + 1, false); };
+    let dragging = false, startScale = opt.upscale;
+    scale.addEventListener("pointerdown", e => { dragging = true; startScale = opt.upscale; scale.setPointerCapture(e.pointerId); fromPointer(e); });
+    scale.addEventListener("pointermove", e => { if (dragging) fromPointer(e); });
+    const endDrag = () => { if (dragging) { dragging = false; emitOpts(); } };
+    scale.addEventListener("pointerup", endDrag); scale.addEventListener("pointercancel", endDrag);
+    scale.addEventListener("keydown", e => {
+      const step = { ArrowLeft:-1, ArrowDown:-1, ArrowRight:1, ArrowUp:1 }[e.key];
+      if (step) { e.preventDefault(); setUp(opt.upscale + step, true); }
+      else if (e.key === "Home") { e.preventDefault(); setUp(1, true); }
+      else if (e.key === "End") { e.preventDefault(); setUp(4, true); }
+    });
     root.querySelectorAll("[data-tg]").forEach(b => b.addEventListener("click", () => { const k = b.getAttribute("data-tg"); opt[k] = !opt[k]; emitOpts(); renderOpts(); }));
     const desc = document.getElementById("desc");
     if (desc) {
@@ -2058,7 +2088,8 @@ def run_removal(opts: dict) -> None:
         grayscale = bool(opts.get("bw", False))
         if remaster:
             with st.spinner("Working on your photo."):
-                state["result"] = run_remaster(state["photo"], upscale, grayscale)
+                # At 1x the button reads "Enhance and upscale", so it upscales by 2x on its own.
+                state["result"] = run_remaster(state["photo"], upscale if upscale > 1 else 2, grayscale)
         else:
             with st.spinner("Removing the background."):
                 state["result"] = run_pipeline(
