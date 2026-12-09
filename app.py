@@ -23,6 +23,7 @@ must survive (the chosen photo, the result) is kept in st.session_state.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -2002,7 +2003,9 @@ def ui_component():
     """Write the widgets page to a private temp folder once and register it with Streamlit."""
     folder = Path(tempfile.mkdtemp(prefix="background_remover_ui_"))   # unique, owner-only folder
     (folder / "index.html").write_text(UI_HTML, encoding="utf-8")
-    return components.declare_component("background_remover_ui", path=str(folder))
+    # The name carries a fingerprint of the page, so a browser never reuses an older copy after an update.
+    fingerprint = hashlib.sha1(UI_HTML.encode("utf-8")).hexdigest()[:10]
+    return components.declare_component(f"background_remover_ui_{fingerprint}", path=str(folder))
 
 
 # ---------------------------------------------------------------------------
