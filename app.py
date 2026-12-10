@@ -23,6 +23,8 @@ must survive (the chosen photo, the result) is kept in st.session_state.
 from __future__ import annotations
 
 import base64
+import ctypes
+import gc
 import hashlib
 import io
 import json
@@ -663,6 +665,17 @@ def usable_cpus() -> int:
     return max(1, count)
 
 
+def trim_memory() -> None:
+    """Give freed memory back to the operating system (Linux only; harmless elsewhere).
+
+    A hosted app is stopped when it passes its memory limit, so lowering the peak matters."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 class DirectSession:
     """Runs the bundled silueta model with onnxruntime alone.
 
@@ -680,6 +693,10 @@ class DirectSession:
         options = ort.SessionOptions()
         options.intra_op_num_threads = min(4, usable_cpus())
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")   # idle threads sleep instead of burning CPU
+        # The model's working memory is large (about 600 MB at its peak). Without a memory pool and
+        # a reuse plan the peak is about 170 MB lower, and the speed is the same.
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
         self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
 
@@ -710,12 +727,17 @@ def load_session(store: dict, model_name: str):
             if len(sessions) >= (1 if LOW_MEMORY else 2):   # keep memory use low
                 sessions.pop(next(iter(sessions)))
             path = bundled_model(model_name) if model_name == "silueta" else None
+            session = None
             if path is not None:
-                sessions[model_name] = DirectSession(path)    # fast path: no rembg import
-            else:
+                try:
+                    session = DirectSession(path)         # fast path: no rembg import
+                except Exception:
+                    LOG.exception("The direct model session could not start, using rembg instead")
+            if session is None:
                 from rembg import new_session            # imported here so the page opens fast
 
-                sessions[model_name] = new_session(model_name)
+                session = new_session(model_name)
+            sessions[model_name] = session
         return sessions[model_name]
 
 
@@ -1095,7 +1117,14 @@ def model_mask(rgb: Image.Image, model_name: str) -> Image.Image:
     """The model's soft mask (0 = background, 255 = subject), the same size as the picture."""
     session = get_session(model_name)
     if isinstance(session, DirectSession):
-        return session.mask(rgb)
+        try:
+            mask = session.mask(rgb)
+            trim_memory()
+            return mask
+        except Exception:
+            LOG.exception("The direct model run failed, using rembg instead")
+            from rembg import new_session
+            session = new_session(model_name)
     from rembg import remove
 
     mask = remove(rgb, session=session, only_mask=True, post_process_mask=False).convert("L")
@@ -1123,7 +1152,8 @@ def photo_cutout(rgb: Image.Image, soft: Image.Image, upscale: int, enhance: boo
 
 
 def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim_edges: bool,
-                 refine_edges: bool, smart: bool, instruction: str, grayscale: bool = False) -> dict:
+                 refine_edges: bool, smart: bool, instruction: str, grayscale: bool = False,
+                 max_side: int | None = None) -> dict:
     """Full pipeline: decode, find the subject, refine, enhance, encode.
 
     Three kinds of picture are handled differently:
@@ -1133,10 +1163,11 @@ def run_pipeline(data: bytes, model_name: str, upscale: int, enhance: bool, trim
       photo - everything else: the model finds the subject, then the edge is snapped to the picture."""
     image = open_image(data)
     notes: list[str] = []
-    original = cap_long_side(normalize(image), MAX_WORK_SIDE)   # the picture as the viewer saw it
+    limit = min(max_side or MAX_WORK_SIDE, MAX_WORK_SIDE)
+    original = cap_long_side(normalize(image), limit)   # the picture as the viewer saw it
     own = existing_alpha(image)
     if own is not None:
-        own = cap_long_side(own, MAX_WORK_SIDE)
+        own = cap_long_side(own, limit)
         mode = "own"
         final = finish_cutout(own.convert("RGB"), own.getchannel("A"), upscale, enhance, trim_edges, refine_edges, mode)
         notes.append("This picture already had a transparent background, so it was kept and cleaned.")
@@ -1210,9 +1241,9 @@ def remaster_photo(rgb: Image.Image, upscale: int) -> Image.Image:
     return ImageEnhance.Color(rgb).enhance(1.05)
 
 
-def run_remaster(data: bytes, upscale: int, grayscale: bool) -> dict:
+def run_remaster(data: bytes, upscale: int, grayscale: bool, max_side: int | None = None) -> dict:
     """Decode, enhance, upscale and encode a photo without removing its background."""
-    original = cap_long_side(normalize(open_image(data)), MAX_WORK_SIDE)
+    original = cap_long_side(normalize(open_image(data)), min(max_side or MAX_WORK_SIDE, MAX_WORK_SIDE))
     final = remaster_photo(original, upscale)
     if grayscale:
         final = to_black_and_white(final)
@@ -2133,20 +2164,43 @@ def run_removal(opts: dict) -> None:
     state["last_run"] = run
     remaster = opts.get("mode") == "remaster"
     t_run = time.perf_counter()
+    failure: Exception | None = None
     try:
         upscale = min(4, max(1, int(opts.get("upscale", 2))))
         grayscale = bool(opts.get("bw", False))
+        smart = bool(opts.get("smart", True))
+        sharpen, trim, refine = bool(opts.get("sharpen", True)), bool(opts.get("trim", True)), bool(opts.get("refine", False))
+        model = DETAIL_MODEL if (opts.get("detail") and not LOW_MEMORY) else DEFAULT_MODEL
+        # Each step down uses less memory or fewer parts. A photo that fails once is tried again
+        # in a simpler way, so one weak step never rejects it.
         if remaster:
-            with st.spinner("Working on your photo."):
-                # At 1x the button reads "Enhance and upscale", so it upscales by 2x on its own.
-                state["result"] = run_remaster(state["photo"], upscale if upscale > 1 else 2, grayscale)
+            first = upscale if upscale > 1 else 2    # at 1x the button reads "Enhance and upscale"
+            attempts = [(first, None), (1, 1280), (1, 896)]
         else:
-            with st.spinner("Removing the background."):
-                state["result"] = run_pipeline(
-                    state["photo"], DETAIL_MODEL if (opts.get("detail") and not LOW_MEMORY) else DEFAULT_MODEL, upscale,
-                    bool(opts.get("sharpen", True)), bool(opts.get("trim", True)), bool(opts.get("refine", False)),
-                    bool(opts.get("smart", True)), str(opts.get("describe", "")), grayscale,
-                )
+            attempts = [(upscale, None, smart, sharpen, trim), (min(upscale, 2), 1280, False, sharpen, trim),
+                        (1, 896, False, False, False)]
+        result = None
+        for number, attempt in enumerate(attempts):
+            try:
+                with st.spinner("Working on your photo." if remaster else "Removing the background."):
+                    if remaster:
+                        result = run_remaster(state["photo"], attempt[0], grayscale, attempt[1])
+                    else:
+                        result = run_pipeline(state["photo"], model, attempt[0], attempt[3], attempt[4], refine,
+                                              attempt[2], str(opts.get("describe", "")), grayscale, attempt[1])
+                if number:
+                    result["notes"] = list(result.get("notes", [])) + [
+                        "This photo needed simpler settings, so some extra steps were skipped."]
+                break
+            except ImageReadError:
+                raise
+            except Exception as exc:      # includes MemoryError: try again with less
+                failure = exc
+                LOG.exception("Processing attempt %d failed", number + 1)
+                trim_memory()
+        if result is None:
+            raise failure if failure else RuntimeError("no result")
+        state["result"] = result
         print(f"[a2a] whole run: {time.perf_counter() - t_run:.1f} s", flush=True)
         counter, prefix = ("up_n", "ade-upscale") if remaster else ("cut_n", "ade-cut")
         state[counter] = state.get(counter, 0) + 1
@@ -2155,12 +2209,14 @@ def run_removal(opts: dict) -> None:
         state["show_bg"] = False
     except ImageReadError as exc:
         state["run_error"] = str(exc)
-    except MemoryError:
-        state["run_error"] = "This photo needs more memory than is available. Try 1x upscale."
-    except Exception:
-        LOG.exception("Processing failed")     # the full details stay in the server log
-        state["run_error"] = ("The photo could not be processed. Please try again, or try 1x upscale. "
-                              "If it keeps happening, the app owner can read the cause in the server log.")
+    except Exception as exc:
+        message = ("The photo could not be processed. Please try again, or try a smaller photo. "
+                   "If it keeps happening, the app owner can read the cause in the server log.")
+        if get_secret("SHOW_ERRORS") == "1":      # owner switch: add SHOW_ERRORS = "1" under Secrets
+            message += f"\n\nDetails for the owner: {type(exc).__name__}: {str(exc)[:300]}"
+        state["run_error"] = message
+    finally:
+        trim_memory()
     state["done"] = run
     st.rerun()
 
