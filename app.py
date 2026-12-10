@@ -683,6 +683,10 @@ class DirectSession:
     server. This does the same work as rembg's silueta session (same resize, same normalising)
     without those imports."""
 
+    # Streamlit runs this file again on every click, which makes a new copy of this class each time,
+    # while the loaded model is kept from an earlier run. So the code must never ask
+    # isinstance(session, DirectSession). It checks this marker instead, which survives reruns.
+    direct_engine = True
     SIZE = (320, 320)
     MEAN = (0.485, 0.456, 0.406)
     STD = (0.229, 0.224, 0.225)
@@ -1116,7 +1120,7 @@ def smart_adjust(rgb: Image.Image, alpha: Image.Image, instruction: str) -> tupl
 def model_mask(rgb: Image.Image, model_name: str) -> Image.Image:
     """The model's soft mask (0 = background, 255 = subject), the same size as the picture."""
     session = get_session(model_name)
-    if isinstance(session, DirectSession):
+    if getattr(session, "direct_engine", False):
         try:
             mask = session.mask(rgb)
             trim_memory()
