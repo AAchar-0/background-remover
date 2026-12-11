@@ -1075,6 +1075,97 @@ def refine_with_grabcut(rgb: Image.Image, mask: Image.Image) -> Image.Image:
         return mask.filter(ImageFilter.GaussianBlur(1.5))   # a soft edge is better than none
 
 
+def remove_thin_lines(after: np.ndarray, before: np.ndarray) -> np.ndarray:
+    """Delete one or two pixel wide lines in the area the keep step added (they are leftovers of box edges)."""
+    try:
+        import cv2
+    except ImportError:
+        return after
+    added = ((after > 0.5) & (before < 0.3)).astype(np.uint8)
+    if not added.any():
+        return after
+    solid = cv2.morphologyEx(added, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return np.where((added == 1) & (solid == 0), 0.0, after).astype(np.float32)
+
+
+def drop_background_patches(rgb: Image.Image, after: np.ndarray, before: np.ndarray) -> np.ndarray:
+    """Remove the background that came back with the keep step, then delete thin leftover lines."""
+    return remove_thin_lines(_drop_patches(rgb, after, before), before)
+
+
+def _drop_patches(rgb: Image.Image, after: np.ndarray, before: np.ndarray) -> np.ndarray:
+    """Remove patches of background that the "keep" step let back in.
+
+    When a box around a plant or person is generous, GrabCut cannot always tell the sea between two
+    leaves from a leaf, so patches of background come back. Two clues are used, and both only look at
+    pixels that the keep step added (pixels the model was already sure about are never touched):
+      1. Colour: the colours of everything already removed are learned, and added pixels that match
+         them and touch the removed area are removed too.
+      2. Smoothness: sea, sky and walls are smooth, while a leaf is separated from them by a strong
+         edge. Smooth added areas that join up with removed background are removed too.
+    If this would remove most of what the keep step added, nothing is changed."""
+    try:
+        import cv2
+    except ImportError:
+        return after
+    added = (after > 0.5) & (before < 0.3)
+    gone = after < 0.05
+    if int(added.sum()) < 50 or int(gone.sum()) < 400:
+        return after
+    height, width = after.shape
+    scale = min(1.0, 900 / max(height, width))                   # work on a smaller copy for speed
+    size = (max(8, round(width * scale)), max(8, round(height * scale)))
+    small = cv2.resize(np.ascontiguousarray(np.asarray(rgb.convert("RGB"))), size, interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(small, cv2.COLOR_RGB2LAB).astype(np.float32)
+    added_s = cv2.resize(added.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+    gone_s = cv2.resize(gone.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+    if int(gone_s.sum()) < 100 or int(added_s.sum()) < 20:
+        return after
+    # Removed background and the thin soft band around it count as "outside" when checking what joins up.
+    outside_s = cv2.resize((after < 0.5).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool) & ~added_s
+
+    # Clue 1: colour. Learn the colours of the removed background.
+    ys, xs = np.nonzero(gone_s)
+    pick = np.random.RandomState(0).choice(len(ys), min(12000, len(ys)), replace=False)
+    samples = np.ascontiguousarray(lab[ys[pick], xs[pick]])
+    k = 5 if len(samples) > 800 else 2
+    _, labels, centers = cv2.kmeans(samples, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 0.5),
+                                    2, cv2.KMEANS_PP_CENTERS)
+    labels = labels.ravel()
+    nearest = np.full(added_s.shape, 1e9, np.float32)
+    for index in range(k):
+        members = samples[labels == index]
+        if len(members) < 20:
+            continue
+        spread = max(8.0, 1.4 * float(np.sqrt(((members - centers[index]) ** 2).sum(axis=1).mean())))
+        nearest = np.minimum(nearest, np.sqrt(((lab - centers[index]) ** 2).sum(axis=2)) / spread)
+    colour_match = (nearest <= 1.0) & added_s
+
+    # Clue 2: smoothness.
+    smooth_lab = cv2.GaussianBlur(lab, (0, 0), 1.2)
+    slope = np.zeros(added_s.shape, np.float32)
+    for channel in range(3):
+        slope = np.maximum(slope, np.hypot(cv2.Sobel(smooth_lab[:, :, channel], cv2.CV_32F, 1, 0, ksize=3) / 8.0,
+                                           cv2.Sobel(smooth_lab[:, :, channel], cv2.CV_32F, 0, 1, ksize=3) / 8.0))
+    smooth = (slope < 3.5) & (added_s | outside_s)
+    _, smooth_parts = cv2.connectedComponents(smooth.astype(np.uint8), connectivity=8)
+    smooth_touch = added_s & smooth & np.isin(smooth_parts, np.unique(smooth_parts[outside_s & smooth])[1:])
+
+    # The colour clue must also join up with removed background, so a blue petal far from the sea stays.
+    _, colour_parts = cv2.connectedComponents((colour_match | outside_s).astype(np.uint8), connectivity=8)
+    colour_touch = colour_match & np.isin(colour_parts, np.unique(colour_parts[outside_s & (colour_parts > 0)]))
+    loosely_smooth = cv2.dilate((slope < 6.0).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+
+    # Colour alone is not enough (a dark leaf can share colours with a dark background), so the colour
+    # clue only counts where the picture is also smooth. Textured areas such as leaves stay.
+    drop_s = (colour_touch & loosely_smooth) | smooth_touch
+    if int(drop_s.sum()) == 0 or int(drop_s.sum()) > 0.55 * int(added_s.sum()):
+        return after
+    drop = cv2.resize(drop_s.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST).astype(bool)
+    drop = cv2.dilate(drop.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & (after > 0.05) & (before < 0.6)
+    return np.where(drop, 0.0, after).astype(np.float32)
+
+
 def apply_regions(rgb: Image.Image, alpha: Image.Image,
                   regions: dict[str, list[Image.Image]]) -> Image.Image:
     """Combine the model's fine edges with what the analysis says to keep or remove."""
@@ -1087,8 +1178,10 @@ def apply_regions(rgb: Image.Image, alpha: Image.Image,
             wanted = np.maximum(wanted, np.asarray(refine_with_grabcut(rgb, mask), np.float32) / 255.0)
         a = np.maximum(a * _grow(wanted, pixels * 3), wanted)
     else:
+        before = a.copy()
         for mask in regions["keep"]:      # bring back anything the model dropped
             a = np.maximum(a, np.asarray(refine_with_grabcut(rgb, mask), np.float32) / 255.0)
+        a = drop_background_patches(rgb, a, before)     # then take out the background that came back with it
         for mask in regions["remove"]:    # make the named things transparent
             gone = np.asarray(mask, np.float32) / 255.0
             gone = _grow(gone, pixels)
@@ -1424,7 +1517,7 @@ iframe { border: 0; color-scheme: normal; }
                color: var(--text); display: flex; align-items: center; }
 .app-head h1 .tag { background: var(--tag-bg); color: var(--tag-ink); padding: .06em .4em; border-radius: 6px; margin-right: .28em; }
 .progress { display: none; }
-.stage { width: 100%; max-width: 340px; margin: .5rem auto 1rem; scroll-margin-top: 80px; }
+.stage { width: 100%; max-width: 220px; margin: .5rem auto 1rem; scroll-margin-top: 80px; }
 .stage-frame { border: 1px solid var(--border); border-radius: 8px; width: 100%; }
 .stage-frame img { display: block; width: 100%; height: auto; }
 .stage-text { text-align: center; margin: .5rem 0 0 !important; color: var(--muted) !important; font-size: .95rem; }
@@ -1462,8 +1555,9 @@ iframe { border: 0; color-scheme: normal; }
 [data-testid="stAlert"], [data-testid="stAlert"] * { color: var(--text) !important; }
 .stSpinner, .stSpinner * { color: var(--text) !important; }
 
-.pair { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin: .5rem 0 1rem; }
-.cell { margin: 0; flex: 1 1 260px; max-width: 340px; }
+/* Two small pictures side by side. They only stack (top and bottom) when there is no room for both. */
+.pair { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: .5rem 0 1rem; }
+.cell { margin: 0; flex: 1 1 120px; min-width: 120px; max-width: 200px; }
 .cell figcaption { text-align: center; font-size: 14px; margin-top: 6px; color: var(--muted); }
 .frame { width: 100%; overflow: hidden; line-height: 0;
          border: 1px solid var(--border); border-radius: 8px; margin: 0 auto; }
@@ -1735,7 +1829,7 @@ UI_HTML = r"""<!doctype html>
   .btn.sm { min-height:36px; padding:6px 10px; font-size:14px; }
   .btn svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round;
              stroke-linejoin:round; flex:none; }
-  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }   /* inside the element, so the frame never clips it */
 
   .box { position:relative; width:min(100%, 340px); aspect-ratio:1/1; margin:0 auto; overflow:hidden; box-sizing:border-box;
          border:1px solid var(--border); border-radius:8px; background-color:var(--surface);
@@ -1761,6 +1855,7 @@ UI_HTML = r"""<!doctype html>
   .opts { max-width:920px; margin:0 auto; }
   .lbl { font-size:14px; color:var(--muted); margin:10px 0 6px; display:block; }
   .opts > .lbl:first-child { margin-top:0; }
+  .opts { padding:0 3px 3px; }
   .scale { position:relative; height:44px; margin:2px 0 6px; touch-action:none; cursor:pointer; user-select:none; }
   .rail { position:absolute; left:19px; right:19px; top:19px; height:6px; border-radius:3px; background:var(--border); }
   .fill { position:absolute; left:19px; top:19px; height:6px; border-radius:3px; background:var(--accent); }
@@ -1769,7 +1864,7 @@ UI_HTML = r"""<!doctype html>
          background:var(--surface); color:var(--muted); border:2px solid var(--border); }
   .dot.done { border-color:var(--accent); color:var(--text); }
   .dot.on { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
-  .scale:focus-visible { outline:2px solid var(--accent); outline-offset:3px; border-radius:22px; }
+  .scale:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; border-radius:22px; }
   .grid4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; }
   .grid4 .btn { width:100%; min-height:44px; }
   .grid4.tg .btn, .tg2 .btn { height:46px; min-height:46px; padding:3px 5px; line-height:1.15; font-size:13px; overflow:hidden;
@@ -2005,7 +2100,7 @@ UI_HTML = r"""<!doctype html>
     html += toggles.map(toggleButton).join('') + '</div><div class="tg2">' + second.map(toggleButton).join('') + '</div>';
     if (args.ai) {
       html += '<span class="lbl">Describe what to remove or keep (optional)</span>' +
-        '<div class="descwrap"><textarea id="desc" maxlength="300" ' + (opt.smart ? '' : 'disabled ') +
+        '<div class="descwrap"><textarea id="desc" maxlength="300" data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false" ' + (opt.smart ? '' : 'disabled ') +
         'placeholder="For example: remove the plant on the left and keep my shoes">' + esc(opt.describe) + '</textarea>' +
         '<button class="btn primary apply" id="apply"' + (!args.has_photo || opt.pending || !opt.smart || !opt.describe.trim() ? ' disabled' : '') + '>' +
         (opt.pending && opt.mode === "remove" ? 'Working...' : 'Apply') + '</button></div>' +
