@@ -767,41 +767,47 @@ def ai_available() -> bool:
 
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-GEMINI_FALLBACK = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash")
+GEMINI_FALLBACK = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash")
 
-AI_PROMPT = """You prepare a photo for background removal. Read the user's instruction carefully.
-The user's instruction (may be empty): "{instruction}"
+AI_PROMPT = """You prepare a photo for background removal. Follow the user's instruction exactly.
+The user's instruction (may be empty, may be in any language): "{instruction}"
 
 Return ONLY a JSON list. Each entry has:
   "label": a short name of the thing,
   "action": "keep", "remove" or "keep_only",
-  "box_2d": [y0, x0, y1, x1] normalised to 0-1000,
-  "mask": the segmentation mask inside the box as a base64 PNG probability map.
+  "box_2d": [y0, x0, y1, x1] normalised to 0-1000, drawn tightly around the whole thing.
 
 What the actions mean:
 - "keep": something that must stay visible. Use it for the main subject and for anything the user
   asks to keep, leave, preserve, retain or "not remove". Example: "leave the bed in the background"
-  gives a "keep" entry for the bed, and the person is kept too.
+  gives a "keep" entry for the bed, and the main subject is kept too.
 - "remove": something that must become transparent. Use it only when the user asks to remove, erase,
   delete, cut out, take away or get rid of something. Example: "remove the plant" gives a "remove"
   entry for the plant. Never remove the main subject unless the user clearly asks.
 - "keep_only": use it only when the user says to keep only certain things ("keep only the dog").
   List exactly those things with this action; everything else will be removed.
 
-Always include ONE "keep" entry for the whole main subject (the person or object the photo is about),
-including ALL its clothing, trousers, skirt, shoes, hair, hat, glasses, bags and anything it holds
-or wears. A person's legs, trousers and shoes are part of the person, so the box must reach the
-person's feet or the bottom of the visible body. Use more entries when the instruction names more
-things. Never output the plain background as "keep".
+Always include ONE "keep" entry for the whole main subject (the person, animal or object the photo is
+about), including everything that belongs to it:
+- A person: all clothing, trousers, skirt, shoes, hair, hat, glasses, bags and anything held or worn.
+  The box must reach the feet or the bottom of the visible body.
+- A flower or plant: ALL its leaves, stems, buds and branches, not only the blooms. The box covers the
+  whole plant, and it may be most of the picture.
+- Any object: its parts, handles, shadows that touch it and anything attached to it.
+Use more entries when the instruction names more things. Never output the plain background (sky, sea,
+wall, floor, blurred scenery) as "keep".
 """
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def available_models(key: str) -> tuple[str, ...]:
-    """Ask the service which Flash models this key can use, newest first.
+    """Ask the service which Flash models this key can use.
 
-    Model names change often, so they are looked up instead of being written into the code."""
-    ranked: list[tuple[float, int, str]] = []
+    Free allowances differ a lot between models. The newest full "Flash" models can have very small
+    daily limits, while the "Flash-Lite" models have the largest free allowance and answer fastest.
+    So the order is: stable Flash-Lite, then Flash-Lite previews, then stable Flash, then Flash
+    previews, newest first inside each group. Model names change often, so they are looked up."""
+    ranked: list[tuple[int, float, str]] = []
     try:
         request = urllib.request.Request(f"{GEMINI_BASE}/models?pageSize=200", headers={"x-goog-api-key": key})
         with urllib.request.urlopen(request, timeout=8) as response:
@@ -810,17 +816,21 @@ def available_models(key: str) -> tuple[str, ...]:
             if "generateContent" not in entry.get("supportedGenerationMethods", []):
                 continue
             name = str(entry.get("name", "")).replace("models/", "")
-            match = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-[a-z0-9.-]+)?", name)
+            match = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-lite)?(-[a-z0-9.-]+)?", name)
             if not match or float(match.group(1)) < 2.5:
                 continue
-            suffix = match.group(2) or ""
-            if any(word in suffix for word in ("image", "tts", "live", "audio", "lite", "robotics", "computer")):
+            suffix = match.group(3) or ""
+            if any(word in suffix for word in ("image", "tts", "live", "audio", "robotics", "computer", "thinking")):
                 continue
-            ranked.append((float(match.group(1)), 0 if not suffix else -1, name))
+            lite = 0 if match.group(2) else 2                 # lite first
+            preview = 1 if suffix else 0                      # stable before preview
+            ranked.append((lite + preview, -float(match.group(1)), name))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         pass
-    names = [name for _, _, name in sorted(ranked, reverse=True)]
-    return tuple(names[:4]) or GEMINI_FALLBACK
+    names = [name for _, _, name in sorted(ranked)]
+    lite = [n for n in names if "-lite" in n][:3]
+    full = [n for n in names if "-lite" not in n][:1]       # one full Flash model as the last resort
+    return tuple(lite + full) or GEMINI_FALLBACK
 
 
 def _error_reason(exc: urllib.error.HTTPError) -> str:
@@ -859,7 +869,7 @@ def _gemini_call(key: str, models: list[str], jpeg: bytes, prompt: str) -> str:
     for model in models:
         # Newer models take a thinking "level", 2.5 takes a "budget"; fall back to neither.
         for thinking in ({"thinkingBudget": 0} if "2.5" in model else {"thinkingLevel": "minimal"}, None):
-            config = {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": 8192}
+            config = {"temperature": 0.1, "responseMimeType": "application/json", "maxOutputTokens": 2048}
             if thinking:
                 config["thinkingConfig"] = thinking
             body = json.dumps({"contents": [{"role": "user", "parts": parts}],
@@ -869,7 +879,7 @@ def _gemini_call(key: str, models: list[str], jpeg: bytes, prompt: str) -> str:
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},
             )
             try:
-                with urllib.request.urlopen(request, timeout=20) as response:
+                with urllib.request.urlopen(request, timeout=15) as response:
                     payload = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 codes.append(exc.code)
@@ -1414,6 +1424,25 @@ iframe { border: 0; color-scheme: normal; }
                color: var(--text); display: flex; align-items: center; }
 .app-head h1 .tag { background: var(--tag-bg); color: var(--tag-ink); padding: .06em .4em; border-radius: 6px; margin-right: .28em; }
 .progress { display: none; }
+.stage { width: 100%; max-width: 340px; margin: .5rem auto 1rem; scroll-margin-top: 80px; }
+.stage-frame { border: 1px solid var(--border); border-radius: 8px; width: 100%; }
+.stage-frame img { display: block; width: 100%; height: auto; }
+.stage-text { text-align: center; margin: .5rem 0 0 !important; color: var(--muted) !important; font-size: .95rem; }
+.demo .lane.scan, .demo .lane.leave { transform: translateX(0%); }
+.demo .reveal.leave { transform: translateX(0%); }
+.demo .reveal.leave img { transform: translateX(0%); }
+@keyframes scan-run { from { transform: translateX(0%); } to { transform: translateX(100%); } }
+@keyframes leave-fwd { from { transform: translateX(0%); } to { transform: translateX(100%); } }
+@keyframes leave-back { from { transform: translateX(0%); } to { transform: translateX(-100%); } }
+@media (prefers-reduced-motion: no-preference) {
+  .demo .lane.scan { animation: scan-run 1.7s ease-in-out infinite alternate; will-change: transform; }
+  .demo .reveal.leave, .demo .lane.leave { animation: leave-fwd 1.1s ease-in-out forwards; will-change: transform; }
+  .demo .reveal.leave img { animation: leave-back 1.1s ease-in-out forwards; will-change: transform; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .demo .reveal.leave, .demo .lane.leave { transform: translateX(100%); }
+  .demo .reveal.leave img { transform: translateX(-100%); }
+}
 .intro-wrap { display: flex; justify-content: center; width: 100%; }
 .intro-center { margin: 0 0 2.2rem !important; text-align: center !important; color: var(--muted) !important; max-width: 46ch; }
 
@@ -1630,6 +1659,27 @@ def demo_images() -> dict | None:
         return None   # the example is decoration, so never let it break the page
 
 
+def stage_html(original_uri: str, size: tuple[int, int], result_uri: str | None = None, backdrop: str = "",
+               label: str = "Removing the background") -> str:
+    """The picture shown while the work runs.
+
+    Waiting: the original photo with a line sweeping to and fro across it.
+    Finished (result_uri given): one last sweep carries the original away and leaves the new picture."""
+    width, height = size
+    dims = f'width="{width}" height="{height}"'
+    if result_uri is None:
+        inner = (f'<img src="{original_uri}" alt="Your photo" {dims}>'
+                 '<div class="lane scan"><div class="bar"></div></div>')
+        caption = f'<p class="stage-text">{escape(label)}</p>'
+    else:
+        inner = (f'<img src="{result_uri}" alt="" {dims}>'
+                 f'<div class="reveal leave"><img src="{original_uri}" alt="" {dims}></div>'
+                 '<div class="lane leave"><div class="bar"></div></div>')
+        caption = '<p class="stage-text">Done</p>'
+    return (f'<div id="a2a-stage" class="stage"><div class="stage-frame demo" role="img" aria-label="{escape(label)}" '
+            f'style="aspect-ratio:{width}/{height};{backdrop}">{inner}</div>{caption}</div>')
+
+
 def demo_hero_html(photo_uri: str, cutout_uri: str, size: tuple[int, int], flower_uri: str | None = None) -> str:
     """Two small tilted pictures that overlap.
 
@@ -1727,6 +1777,9 @@ UI_HTML = r"""<!doctype html>
   .tg2 { display:flex; gap:10px; margin-top:10px; }
   .tg2 .btn { height:36px; min-height:36px; padding:2px 8px; }
   .tg2 .btn { flex:1 1 0; }
+  .descwrap { position:relative; }
+  .descwrap textarea { padding-bottom:46px; }
+  .apply { position:absolute; right:8px; bottom:8px; min-height:32px; height:32px; padding:0 16px; font-size:14px; font-weight:600; }
   textarea { width:100%; box-sizing:border-box; min-height:64px; padding:10px 12px; resize:vertical; background:var(--surface);
              color:var(--text); border:1px solid var(--border); border-radius:8px; }
   textarea::placeholder { color:var(--muted); }
@@ -1952,8 +2005,10 @@ UI_HTML = r"""<!doctype html>
     html += toggles.map(toggleButton).join('') + '</div><div class="tg2">' + second.map(toggleButton).join('') + '</div>';
     if (args.ai) {
       html += '<span class="lbl">Describe what to remove or keep (optional)</span>' +
-        '<textarea id="desc" maxlength="300" ' + (opt.smart ? '' : 'disabled ') +
+        '<div class="descwrap"><textarea id="desc" maxlength="300" ' + (opt.smart ? '' : 'disabled ') +
         'placeholder="For example: remove the plant on the left and keep my shoes">' + esc(opt.describe) + '</textarea>' +
+        '<button class="btn primary apply" id="apply"' + (!args.has_photo || opt.pending || !opt.smart || !opt.describe.trim() ? ' disabled' : '') + '>' +
+        (opt.pending && opt.mode === "remove" ? 'Working...' : 'Apply') + '</button></div>' +
         '<p class="note">' + (opt.smart ? 'Smart cutout sends a smaller copy of your photo to Google to understand it. Turn it off to keep the photo on this server.' : 'Smart cutout is off, so the description is ignored.') + '</p>';
     }
     const disabled = !args.has_photo || opt.pending;
@@ -1990,16 +2045,30 @@ UI_HTML = r"""<!doctype html>
     root.querySelectorAll("[data-tg]").forEach(b => b.addEventListener("click", () => { const k = b.getAttribute("data-tg"); opt[k] = !opt[k]; emitOpts(); renderOpts(); }));
     const desc = document.getElementById("desc");
     if (desc) {
-      desc.addEventListener("input", () => { opt.describe = desc.value; clearTimeout(describeTimer); describeTimer = setTimeout(emitOpts, 600); });
+      desc.addEventListener("input", () => {
+        opt.describe = desc.value; clearTimeout(describeTimer); describeTimer = setTimeout(emitOpts, 600);
+        const apply = document.getElementById("apply"); if (apply) apply.disabled = !args.has_photo || opt.pending || !desc.value.trim();
+      });
+      const apply = document.getElementById("apply");
+      if (apply) apply.addEventListener("click", () => startRun("remove"));
       desc.addEventListener("blur", () => { clearTimeout(describeTimer); emitOpts(); });
     }
-    root.querySelectorAll("[data-run]").forEach(btn => btn.addEventListener("click", () => {
-      const d = document.getElementById("desc"); if (d) opt.describe = d.value;
-      opt.mode = btn.getAttribute("data-run");
-      opt.run += 1; opt.pending = opt.run; emitOpts(); renderOpts();
-    }));
+    root.querySelectorAll("[data-run]").forEach(btn => btn.addEventListener("click", () => startRun(btn.getAttribute("data-run"))));
     fitToggles();
     resize();
+  }
+
+  // Start a run (Remove background, Apply or Enhance) and bring the progress picture into view.
+  function startRun(mode) {
+    const d = document.getElementById("desc"); if (d) opt.describe = d.value;
+    opt.mode = mode;
+    opt.run += 1; opt.pending = opt.run; emitOpts(); renderOpts();
+    let tries = 0;
+    const timer = setInterval(() => {
+      const doc = parentDoc(), stage = doc && doc.getElementById("a2a-stage");
+      if (stage) { clearInterval(timer); stage.scrollIntoView({ behavior:"smooth", block:"center" }); }
+      else if (++tries > 40) clearInterval(timer);        // give up after about 8 seconds
+    }, 200);
   }
 
   // Every toggle button has the same size; only the text inside is shrunk until it fits.
@@ -2156,7 +2225,7 @@ def handle_new_photo(shot) -> None:
     st.rerun()
 
 
-def run_removal(opts: dict) -> None:
+def run_removal(opts: dict, stage=None) -> None:
     """Run the background removal when the Remove background button has been pressed."""
     state = st.session_state
     try:
@@ -2169,6 +2238,11 @@ def run_removal(opts: dict) -> None:
     remaster = opts.get("mode") == "remaster"
     t_run = time.perf_counter()
     failure: Exception | None = None
+    shown_original = state.get("preview_uri")
+    shown_size = (state.get("preview_w") or 4, state.get("preview_h") or 3)
+    if stage is not None and shown_original:       # the waiting picture appears at once
+        stage.markdown(stage_html(shown_original, shown_size, label="Enhancing your photo" if remaster else "Removing the background"),
+                       unsafe_allow_html=True)
     try:
         upscale = min(4, max(1, int(opts.get("upscale", 2))))
         grayscale = bool(opts.get("bw", False))
@@ -2186,12 +2260,11 @@ def run_removal(opts: dict) -> None:
         result = None
         for number, attempt in enumerate(attempts):
             try:
-                with st.spinner("Working on your photo." if remaster else "Removing the background."):
-                    if remaster:
-                        result = run_remaster(state["photo"], attempt[0], grayscale, attempt[1])
-                    else:
-                        result = run_pipeline(state["photo"], model, attempt[0], attempt[3], attempt[4], refine,
-                                              attempt[2], str(opts.get("describe", "")), grayscale, attempt[1])
+                if remaster:
+                    result = run_remaster(state["photo"], attempt[0], grayscale, attempt[1])
+                else:
+                    result = run_pipeline(state["photo"], model, attempt[0], attempt[3], attempt[4], refine,
+                                          attempt[2], str(opts.get("describe", "")), grayscale, attempt[1])
                 if number:
                     result["notes"] = list(result.get("notes", [])) + [
                         "This photo needed simpler settings, so some extra steps were skipped."]
@@ -2206,6 +2279,10 @@ def run_removal(opts: dict) -> None:
             raise failure if failure else RuntimeError("no result")
         state["result"] = result
         print(f"[a2a] whole run: {time.perf_counter() - t_run:.1f} s", flush=True)
+        if stage is not None and shown_original:   # one last sweep carries the original away
+            backdrop = "" if remaster else backdrop_css("checker", "#ffffff", None)
+            stage.markdown(stage_html(shown_original, shown_size, result["result_uri"], backdrop), unsafe_allow_html=True)
+            time.sleep(1.25)
         counter, prefix = ("up_n", "ade-upscale") if remaster else ("cut_n", "ade-cut")
         state[counter] = state.get(counter, 0) + 1
         state["result_name"] = f"{prefix}-{state[counter]}"      # ade-cut-1, ade-cut-2 ... or ade-upscale-1 ...
@@ -2220,6 +2297,8 @@ def run_removal(opts: dict) -> None:
             message += f"\n\nDetails for the owner: {type(exc).__name__}: {str(exc)[:300]}"
         state["run_error"] = message
     finally:
+        if stage is not None and state.get("run_error"):
+            stage.empty()
         trim_memory()
     state["done"] = run
     st.rerun()
@@ -2264,7 +2343,7 @@ def render_results(ui) -> None:
     width, height = result["size"]
     st.caption(f"Output size: {width} x {height} px. Saved as a transparent PNG.")
     for note in result.get("notes", []):
-        st.caption(note)
+        (st.info if note.startswith("Smart cutout") else st.caption)(note)
 
     stem = state.get("result_name", "ade-cut-1")
     with st.container(key="actions"):
@@ -2324,8 +2403,9 @@ def render_app() -> None:
     else:
         hero_slot.markdown(f'<div class="intro-wrap"><p class="intro-center">{INTRO}</p></div>', unsafe_allow_html=True)
 
+    stage = st.empty()      # the waiting picture and the final sweep appear here
     if isinstance(opts, dict):
-        run_removal(opts)
+        run_removal(opts, stage)
     if state.get("run_error"):
         st.error(state["run_error"])
     if state.get("result"):
