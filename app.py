@@ -1838,9 +1838,6 @@ UI_HTML = r"""<!doctype html>
   .box.drag { border-color:var(--accent); outline:2px solid var(--accent); }
   .stack { display:flex; flex-direction:column; align-items:center; gap:10px; }
   .stack .btn { width:190px; }
-  .plus { width:46px; height:46px; border:1px solid var(--border); border-radius:50%; background:var(--surface);
-          display:flex; align-items:center; justify-content:center; }
-  .plus svg { width:24px; height:24px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; }
   .hint { font-size:13px; background:var(--surface); padding:2px 8px; border-radius:4px; }
   .shot { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
   .change { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); }
@@ -1872,6 +1869,12 @@ UI_HTML = r"""<!doctype html>
   .tg2 { display:flex; gap:10px; margin-top:10px; }
   .tg2 .btn { height:36px; min-height:36px; padding:2px 8px; }
   .tg2 .btn { flex:1 1 0; }
+  .dtoggle { display:flex; align-items:center; gap:6px; width:100%; background:none; border:0; color:var(--muted);
+             font:inherit; font-size:14px; text-align:left; padding:10px 0 6px; cursor:pointer; border-radius:6px; }
+  .dtoggle svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round;
+                 stroke-linejoin:round; transition:transform .15s; flex:none; }
+  .dtoggle[aria-expanded="true"] svg { transform:rotate(180deg); }
+  [hidden] { display:none !important; }
   .descwrap { position:relative; }
   .descwrap textarea { padding-bottom:46px; }
   .apply { position:absolute; right:8px; bottom:8px; min-height:32px; height:32px; padding:0 16px; font-size:14px; font-weight:600; }
@@ -2032,7 +2035,7 @@ UI_HTML = r"""<!doctype html>
       html += '<img class="shot" src="' + esc(args.preview) + '" alt="Your chosen photo">' +
               '<button class="btn change" data-act="change">Change photo</button>';
     } else {
-      html += '<div class="stack"><div class="plus">' + ICON.plus + '</div>' +
+      html += '<div class="stack">' +
         '<button class="btn" data-act="upload">' + ICON.upload + 'Upload photo</button>' +
         '<button class="btn" data-act="paste">' + ICON.paste + 'Paste here</button>' +
         '<button class="btn" data-act="camera">' + ICON.camera + 'Camera</button>' +
@@ -2077,7 +2080,7 @@ UI_HTML = r"""<!doctype html>
   }
 
   // ============================ options: choices + run ============================
-  const opt = { upscale:2, sharpen:true, trim:true, refine:false, smart:true, detail:false, bw:false, describe:"", run:0, mode:"remove", pending:0 };
+  const opt = { upscale:2, sharpen:true, trim:true, refine:false, smart:true, detail:false, bw:false, describe:"", descOpen:false, run:0, mode:"remove", pending:0 };
   let describeTimer = null;
   function emitOpts() { setValue({ upscale:opt.upscale, sharpen:opt.sharpen, trim:opt.trim, refine:opt.refine, smart:opt.smart, detail:opt.detail, bw:opt.bw, describe:opt.describe, run:opt.run, mode:opt.mode }); }
 
@@ -2099,12 +2102,14 @@ UI_HTML = r"""<!doctype html>
             '<span class="lbl">Finishing</span><div class="grid4 tg" role="group" aria-label="Finishing">';
     html += toggles.map(toggleButton).join('') + '</div><div class="tg2">' + second.map(toggleButton).join('') + '</div>';
     if (args.ai) {
-      html += '<span class="lbl">Describe what to remove or keep (optional)</span>' +
-        '<div class="descwrap"><textarea id="desc" maxlength="300" data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false" ' + (opt.smart ? '' : 'disabled ') +
+      html += '<button class="dtoggle" id="dtoggle" aria-expanded="' + (opt.descOpen ? 'true' : 'false') + '" aria-controls="dpanel">' +
+        '<span>Describe what to remove or keep' + (!opt.descOpen && opt.describe.trim() ? ' (added)' : '') + '</span>' +
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>' +
+        '<div id="dpanel"' + (opt.descOpen ? '' : ' hidden') + '><div class="descwrap"><textarea id="desc" maxlength="300" data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false" ' + (opt.smart ? '' : 'disabled ') +
         'placeholder="For example: remove the plant on the left and keep my shoes">' + esc(opt.describe) + '</textarea>' +
         '<button class="btn primary apply" id="apply"' + (!args.has_photo || opt.pending || !opt.smart || !opt.describe.trim() ? ' disabled' : '') + '>' +
         (opt.pending && opt.mode === "remove" ? 'Working...' : 'Apply') + '</button></div>' +
-        '<p class="note">' + (opt.smart ? 'Smart cutout sends a smaller copy of your photo to Google to understand it. Turn it off to keep the photo on this server.' : 'Smart cutout is off, so the description is ignored.') + '</p>';
+        '<p class="note">' + (opt.smart ? 'Smart cutout sends a smaller copy of your photo to Google to understand it. Turn it off to keep the photo on this server.' : 'Smart cutout is off, so the description is ignored.') + '</p></div>';
     }
     const disabled = !args.has_photo || opt.pending;
     html += '<div class="runrow"><button class="btn primary run" data-run="remove"' + (disabled ? ' disabled' : '') + '>' + (opt.pending && opt.mode === "remove" ? 'Working...' : 'Remove background') + '</button>' +
@@ -2138,6 +2143,12 @@ UI_HTML = r"""<!doctype html>
       else if (e.key === "End") { e.preventDefault(); setUp(4, true); }
     });
     root.querySelectorAll("[data-tg]").forEach(b => b.addEventListener("click", () => { const k = b.getAttribute("data-tg"); opt[k] = !opt[k]; emitOpts(); renderOpts(); }));
+    const toggle = document.getElementById("dtoggle");
+    if (toggle) toggle.addEventListener("click", () => {
+      const field = document.getElementById("desc"); if (field) opt.describe = field.value;
+      opt.descOpen = !opt.descOpen; renderOpts();
+      if (opt.descOpen) { const f = document.getElementById("desc"); if (f && !f.disabled) f.focus(); }
+    });
     const desc = document.getElementById("desc");
     if (desc) {
       desc.addEventListener("input", () => {
